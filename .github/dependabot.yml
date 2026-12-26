@@ -10,6 +10,11 @@ updates:
       # isn't a major-version bump (more likely to need review) into one.
       minor-and-patch:
         update-types: ["minor", "patch"]
+    ignore:
+      # The types should follow the Node version we run, not the newest
+      # release. Raise the major by hand when Node itself is upgraded.
+      - dependency-name: "@types/node"
+        update-types: ["version-update:semver-major"]
 
   - package-ecosystem: "github-actions"
     directory: "/"

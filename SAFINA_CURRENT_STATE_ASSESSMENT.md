@@ -1036,3 +1036,15 @@ Two findings, both different from the previous five passes: dependency vulnerabi
 A catalog check against the live project found `0041` applied but `0042` (audit-log lockdown, §49) and `0043` (login-email sync, §52) still missing, although both had been merged into `main` with their sections describing them as fixes. Until then any tenant member could still read and forge audit entries, and notification emails could still go to a superseded address. Both were applied by hand, and a re-run of the check returned `true` for all three of `0041`, `0042` and `0043`.
 
 This is the third time the live schema has been found behind the repo (§40, §46, now). The check proves the objects exist, not their behavior: `0042` and `0043` have had no behavioral test against the live project. **Still unverified:** a plan PDF export from the deployed app after the renderer hardening in §51.
+
+---
+
+## 54. Migration Automation
+
+`.github/workflows/migrate.yml` applies `supabase/migrations/` to the live project whenever a migration reaches `main`, using the Supabase CLI (3.8.0). It can also be run by hand with `preview` (list pending), `apply`, or `baseline`.
+
+**One-time setup, not yet done:** add the `SUPABASE_DB_URL` repository secret (session pooler connection string), then run the workflow once with `baseline`. That records `0001`–`0043` as applied without executing them. Until the baseline is run, an automatic `apply` fails on `0001` (the tables already exist) without changing anything.
+
+**Tested** against a throwaway local Postgres: baseline of the 43 files executed none of them, a following push applied only a new probe migration, and a second push was a no-op. Not yet run against the live project.
+
+**Limits.** Vercel deploys and this workflow start independently on a merge, so a migration must stay compatible with both the old and new code. Baseline trusts the earlier catalog checks; `0014` (a one-off rescale of custom-column order) was never separately verified. Correction to §45: `0031` had added `application/json` to the `company-documents` allow-list, so the old export upload was not necessarily rejected; the later `0020`+`0029` catch-up removed that type on the live project, which no longer matters because exports use their own bucket.

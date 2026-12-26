@@ -1,0 +1,59 @@
+name: Database migrations
+
+# Applies supabase/migrations/ to the live project when they reach main.
+# Needs the SUPABASE_DB_URL repository secret: the *session pooler* connection
+# string (the direct db.<ref>.supabase.co host is IPv6-only, which GitHub
+# runners can't reach), with any special characters in the password
+# percent-encoded.
+
+on:
+  push:
+    branches: [main]
+    paths: ["supabase/migrations/**"]
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "preview lists pending migrations; baseline is the one-time first run"
+        type: choice
+        options: [preview, apply, baseline]
+        default: preview
+
+permissions:
+  contents: read
+
+concurrency:
+  group: database-migrations
+  cancel-in-progress: false
+
+jobs:
+  migrate:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    env:
+      SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}
+      ACTION: ${{ inputs.action || 'apply' }}
+      CLI: npx --yes supabase@3.8.0
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Check the secret is set
+        run: |
+          test -n "$SUPABASE_DB_URL" || { echo "::error::Add the SUPABASE_DB_URL repository secret"; exit 1; }
+
+      # 0001-0043 were applied by hand, so record them as applied without
+      # running them. The upper bound is fixed on purpose: a later re-run must
+      # never mark a newer, unapplied migration as done.
+      - name: Baseline the hand-applied migrations
+        if: env.ACTION == 'baseline'
+        run: $CLI migration repair --status applied $(seq -f "%04g" 1 43) --db-url "$SUPABASE_DB_URL" --yes
+
+      - name: Apply pending migrations
+        if: env.ACTION == 'apply'
+        run: $CLI db push --db-url "$SUPABASE_DB_URL" --yes
+
+      - name: Show what is still pending
+        run: $CLI db push --db-url "$SUPABASE_DB_URL" --dry-run

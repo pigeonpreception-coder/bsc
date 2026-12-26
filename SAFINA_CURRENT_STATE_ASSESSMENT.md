@@ -1028,3 +1028,11 @@ Two findings, both different from the previous five passes: dependency vulnerabi
 **Looked at and left alone:** AI-generated scorecard rows (`rowsToInsert`) store the model's weights as-is, unlike the 0–100 validation human edits get; the perspective is database-checked, and a bad weight is a quality problem rather than a security one.
 
 **Verified:** no code change, so `tsc`/`lint`/`vitest` are unaffected (325 tests). **`0043` not yet verified against the live project.**
+
+---
+
+## 53. Live Database Confirmed Current Through `0043` (2026-12-26)
+
+A catalog check against the live project found `0041` applied but `0042` (audit-log lockdown, §49) and `0043` (login-email sync, §52) still missing, although both had been merged into `main` with their sections describing them as fixes. Until then any tenant member could still read and forge audit entries, and notification emails could still go to a superseded address. Both were applied by hand, and a re-run of the check returned `true` for all three of `0041`, `0042` and `0043`.
+
+This is the third time the live schema has been found behind the repo (§40, §46, now). The check proves the objects exist, not their behavior: `0042` and `0043` have had no behavioral test against the live project. **Still unverified:** a plan PDF export from the deployed app after the renderer hardening in §51.

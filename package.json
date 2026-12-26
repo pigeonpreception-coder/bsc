@@ -11,7 +11,7 @@
     "test:watch": "vitest"
   },
   "dependencies": {
-    "@anthropic-ai/sdk": "^0.110.0",
+    "@anthropic-ai/sdk": "^1.25.0",
     "@sentry/nextjs": "^10.78.2",
     "@sparticuz/chromium": "^158.0.1",
     "@supabase/ssr": "^0.12.7",

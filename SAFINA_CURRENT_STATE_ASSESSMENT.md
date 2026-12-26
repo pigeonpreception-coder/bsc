@@ -1048,3 +1048,15 @@ This is the third time the live schema has been found behind the repo (§40, §4
 **Tested** against a throwaway local Postgres: baseline of the 43 files executed none of them, a following push applied only a new probe migration, and a second push was a no-op. Not yet run against the live project.
 
 **Limits.** Vercel deploys and this workflow start independently on a merge, so a migration must stay compatible with both the old and new code. Baseline trusts the earlier catalog checks; `0014` (a one-off rescale of custom-column order) was never separately verified. Correction to §45: `0031` had added `application/json` to the `company-documents` allow-list, so the old export upload was not necessarily rejected; the later `0020`+`0029` catch-up removed that type on the live project, which no longer matters because exports use their own bucket.
+
+---
+
+## 55. Dependency Update and Vulnerability Audit (December 2026)
+
+`npm audit --omit=dev` showed 9 production advisories (3 high, 6 moderate), all with non-breaking fixes. In-range updates and `npm audit fix` cleared the high ones (`mammoth`, `ws`, `es-toolkit`); 5 moderate remain in `glob`/`minimatch`, pulled in by Sentry's build-time plugin and lint tooling, fixable only by forcing breaking versions.
+
+Also: `next`/`eslint-config-next` 16.5.3, `react`/`react-dom` 19.3.1, and `@sparticuz/chromium` 149 to 158 so the serverless browser matches the Chrome that `puppeteer` 25.19 targets (it now requires Node 22.17+ or 24). GitHub Actions moved to `checkout@v7`, `setup-node@v6`, `codeql-action@v4`.
+
+**Held back (major versions, not tried):** TypeScript 7, ESLint 10, `@types/node` 26 (CI runs Node 22), Vitest 5, Sentry 11, Anthropic SDK 1.x, Puppeteer 26.
+
+**Verified:** `tsc`, `lint`, 325 tests, `next build`, and a real plan PDF rendered in local Chrome 158 — layout, table of contents and page numbers correct, and injected markup in a section number and title rendered as text. That closes the open check from §51 for local rendering. **Not verified:** the serverless Chromium binary only runs on Vercel, so a PDF export from a deployment is still needed.

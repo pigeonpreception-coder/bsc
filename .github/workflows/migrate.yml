@@ -34,9 +34,9 @@ jobs:
       ACTION: ${{ inputs.action || 'apply' }}
       CLI: npx --yes supabase@3.8.0
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with:
           node-version: 22
 

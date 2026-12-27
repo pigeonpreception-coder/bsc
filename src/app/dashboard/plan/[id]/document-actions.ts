@@ -1,5 +1,6 @@
 "use server";
 
+import * as Sentry from "@sentry/nextjs";
 import { revalidatePath } from "next/cache";
 import { createClient } from "@/lib/supabase/server";
 import { requireCompanyAdminForPlan } from "./shared";
@@ -14,6 +15,7 @@ import {
   type ObjectiveResult,
 } from "@/lib/strategic-theme-generation";
 import { checkAiGenerationRateLimit, recordAiGenerationAttempt } from "@/lib/rate-limit";
+import { isUserError, UserError } from "@/lib/user-error";
 
 // Sections 1-4 are descriptive/analytical and depend only on the Business
 // Profile + Strategic Profile intake — Section 5 (Strategic Themes) and
@@ -25,7 +27,7 @@ export async function generatePlanDocumentIntro(planId: string) {
   const { user, plan } = await requireCompanyAdminForPlan(planId);
 
   const rateLimit = await checkAiGenerationRateLimit(user.id);
-  if (!rateLimit.allowed) throw new Error(rateLimit.reason);
+  if (!rateLimit.allowed) throw new UserError(rateLimit.reason);
 
   let result;
   try {
@@ -59,7 +61,7 @@ export async function generatePlanSection5(planId: string) {
   const { user, plan } = await requireCompanyAdminForPlan(planId);
 
   const rateLimit = await checkAiGenerationRateLimit(user.id);
-  if (!rateLimit.allowed) throw new Error(rateLimit.reason);
+  if (!rateLimit.allowed) throw new UserError(rateLimit.reason);
 
   try {
     const objectives = await generateCorporateObjectives(planId, plan.tenant_id);
@@ -74,9 +76,11 @@ export async function generatePlanSection5(planId: string) {
       themes = await generateStrategicThemes(planId, plan.tenant_id, objectives);
       await alignObjectivesToThemes(planId, plan.tenant_id, objectives, themes);
     } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      throw new Error(
-        `Corporate Objectives were regenerated successfully, but Strategic Themes/alignment failed: ${message}. Click "Regenerate Section 5" again — it redoes all three steps cleanly from the new objectives.`,
+      // Reported here, because the UserError thrown below is not.
+      if (!isUserError(err)) Sentry.captureException(err, { extra: { context: "generatePlanSection5", planId } });
+      const reason = isUserError(err) ? `: ${err.message}` : ".";
+      throw new UserError(
+        `Corporate Objectives were regenerated successfully, but Strategic Themes/alignment failed${reason} Click "Regenerate Section 5" again — it redoes all three steps cleanly from the new objectives.`,
       );
     }
 
@@ -101,7 +105,7 @@ export async function generatePlanDocumentClosing(planId: string) {
   const { user, plan } = await requireCompanyAdminForPlan(planId);
 
   const rateLimit = await checkAiGenerationRateLimit(user.id);
-  if (!rateLimit.allowed) throw new Error(rateLimit.reason);
+  if (!rateLimit.allowed) throw new UserError(rateLimit.reason);
 
   const supabase = await createClient();
   const [{ data: themeRows }, { data: objectiveRows }] = await Promise.all([

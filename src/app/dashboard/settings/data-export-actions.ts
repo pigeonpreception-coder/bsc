@@ -3,6 +3,8 @@
 import { getCurrentUser } from "@/lib/auth";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { writeAuditLog } from "@/lib/audit-log";
+import { fetchAll } from "@/lib/fetch-all";
+import { UserError } from "@/lib/user-error";
 
 const SIGNED_URL_TTL_SECONDS = 60 * 60;
 
@@ -17,44 +19,81 @@ const SIGNED_URL_TTL_SECONDS = 60 * 60;
 // a future pass can add a table-selection option if that's ever needed.
 export async function exportTenantData() {
   const user = await getCurrentUser();
-  if (!user || user.role !== "company_admin" || !user.tenant_id) throw new Error("Not authorized");
+  if (!user || user.role !== "company_admin" || !user.tenant_id) throw new UserError("Not authorized");
 
   const admin = createAdminClient();
   const tenantId = user.tenant_id;
 
-  const [
-    { data: tenant },
-    { data: strategicPlans },
-    { data: orgPositions },
-    { data: scorecards },
-    { data: scorecardRows },
-    { data: users },
-    { data: auditLog },
-  ] = await Promise.all([
-    admin
-      .from("tenants")
-      .select("id, company_name, license_tier, license_status, license_start, license_end, created_at")
-      .eq("id", tenantId)
-      .maybeSingle(),
-    admin.from("strategic_plans").select("*").eq("tenant_id", tenantId).order("created_at", { ascending: false }),
-    admin.from("org_positions").select("*").eq("tenant_id", tenantId).order("sort_order", { ascending: true }),
-    admin.from("scorecards").select("*").eq("tenant_id", tenantId),
-    admin.from("scorecard_rows").select("*").eq("tenant_id", tenantId),
-    admin.from("users").select("id, email, full_name, role, department, status, created_at").eq("tenant_id", tenantId),
-    admin.from("audit_log").select("*").eq("tenant_id", tenantId).order("timestamp", { ascending: false }).limit(5000),
-  ]);
+  // Any failed read throws: a customer may keep this file as their only copy,
+  // so an incomplete one must never look complete.
+  const [{ data: tenant, error: tenantError }, strategicPlans, orgPositions, scorecards, scorecardRows, users, auditLog] =
+    await Promise.all([
+      admin
+        .from("tenants")
+        .select("id, company_name, license_tier, license_status, license_start, license_end, created_at")
+        .eq("id", tenantId)
+        .maybeSingle(),
+      fetchAll((from, to) =>
+        admin
+          .from("strategic_plans")
+          .select("*")
+          .eq("tenant_id", tenantId)
+          .order("created_at", { ascending: false })
+          .order("id")
+          .range(from, to),
+      ),
+      fetchAll((from, to) =>
+        admin
+          .from("org_positions")
+          .select("*")
+          .eq("tenant_id", tenantId)
+          .order("sort_order", { ascending: true })
+          .order("id")
+          .range(from, to),
+      ),
+      fetchAll((from, to) =>
+        admin.from("scorecards").select("*").eq("tenant_id", tenantId).order("id").range(from, to),
+      ),
+      fetchAll((from, to) =>
+        admin.from("scorecard_rows").select("*").eq("tenant_id", tenantId).order("id").range(from, to),
+      ),
+      fetchAll((from, to) =>
+        admin
+          .from("users")
+          .select("id, email, full_name, role, department, status, created_at")
+          .eq("tenant_id", tenantId)
+          .order("id")
+          .range(from, to),
+      ),
+      // Oldest first, so an entry written while the export runs is added at
+      // the end instead of shifting every page after it.
+      fetchAll((from, to) =>
+        admin
+          .from("audit_log")
+          .select("*")
+          .eq("tenant_id", tenantId)
+          .order("timestamp", { ascending: true })
+          .order("id")
+          .range(from, to),
+      ),
+    ]);
+  if (tenantError) throw tenantError;
   if (!tenant) throw new Error("Tenant not found");
 
+  const tables = {
+    strategic_plans: strategicPlans,
+    org_positions: orgPositions,
+    scorecards,
+    scorecard_rows: scorecardRows,
+    users,
+    audit_log: auditLog,
+  };
   const exportPayload = {
     exported_at: new Date().toISOString(),
     exported_by: user.email,
+    row_counts: Object.fromEntries(Object.entries(tables).map(([table, rows]) => [table, rows.length])),
     tenant,
-    strategic_plans: strategicPlans ?? [],
-    org_positions: orgPositions ?? [],
-    scorecards: scorecards ?? [],
-    scorecard_rows: scorecardRows ?? [],
-    users: users ?? [],
-    audit_log: auditLog ?? [],
+    ...tables,
   };
 
   // A dedicated bucket, not company-documents — that bucket's storage RLS

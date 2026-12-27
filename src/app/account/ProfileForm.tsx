@@ -4,6 +4,7 @@ import { useState, useTransition } from "react";
 import { useRouter } from "next/navigation";
 import { createClient } from "@/lib/supabase/client";
 import { updateProfile, updateNotificationPreference, updateSmsNotificationPreference } from "./actions";
+import { actionErrorMessage } from "@/lib/user-error";
 
 const inputClass =
   "mt-1 w-full rounded-md border border-gray-300 px-3 py-2 text-sm focus:border-gold focus:outline-none focus:ring-1 focus:ring-gold";
@@ -32,7 +33,7 @@ export default function ProfileForm({
         await updateProfile(formData);
         router.refresh();
       } catch (err) {
-        setError(err instanceof Error ? err.message : "Something went wrong. Please try again.");
+        setError(actionErrorMessage(err));
       }
     });
   };
@@ -97,7 +98,7 @@ function EmailChangeForm({ currentEmail }: { currentEmail: string }) {
         if (error) throw error;
         setSubmitted(true);
       } catch (err) {
-        setError(err instanceof Error ? err.message : "Something went wrong. Please try again.");
+        setError(actionErrorMessage(err));
       }
     });
   };
@@ -170,7 +171,7 @@ function NotificationPreferenceToggle({
         await action(next);
       } catch (err) {
         setEnabled(previous);
-        setError(err instanceof Error ? err.message : "Something went wrong. Please try again.");
+        setError(actionErrorMessage(err));
       }
     });
   };

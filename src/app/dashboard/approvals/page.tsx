@@ -2,7 +2,8 @@ import { redirect } from "next/navigation";
 import Link from "next/link";
 import { getCurrentUser } from "@/lib/auth";
 import { createClient } from "@/lib/supabase/server";
-import { listPendingApprovalsForUser, type OrgPositionLite } from "@/lib/approval-hierarchy";
+import { fetchAll } from "@/lib/fetch-all";
+import { listPendingApprovalsForUser, loadApprovalPositions, loadScorecardPositions } from "@/lib/approval-hierarchy";
 import ApprovalControls from "./ApprovalControls";
 
 const PENDING_STATUSES = ["pending_manager_review", "pending_final_review"];
@@ -18,24 +19,33 @@ export default async function ApprovalsPage() {
   if (!user.tenant_id) redirect("/dashboard");
 
   const supabase = await createClient();
+  const tenantId = user.tenant_id;
 
-  const [{ data: scorecards }, { data: positions }] = await Promise.all([
-    supabase
-      .from("scorecards")
-      .select("id, name, scorecard_type, department_name, owner_user_id, workflow_status")
-      .eq("tenant_id", user.tenant_id)
-      .in("workflow_status", PENDING_STATUSES)
-      .order("id", { ascending: true }),
-    supabase.from("org_positions").select("id, user_id, reports_to_id, position_type").eq("tenant_id", user.tenant_id),
+  const [allScorecards, positions] = await Promise.all([
+    fetchAll((from, to) =>
+      supabase
+        .from("scorecards")
+        .select("id, name, scorecard_type, department_name, owner_user_id, workflow_status")
+        .eq("tenant_id", tenantId)
+        .in("workflow_status", PENDING_STATUSES)
+        .order("id", { ascending: true })
+        .range(from, to),
+    ),
+    loadApprovalPositions(supabase, tenantId),
   ]);
+  const positionOf = await loadScorecardPositions(supabase, tenantId, allScorecards.map((s) => s.id));
 
-  const allScorecards = scorecards ?? [];
   // Approval authority is entirely position-based (see
   // src/lib/approval-hierarchy.ts) — this page shows only the BSCs the API
   // would actually accept from this specific user, not a role-gated view.
   const entries = listPendingApprovalsForUser(
-    (positions ?? []) as OrgPositionLite[],
-    allScorecards.map((s) => ({ id: s.id, ownerId: s.owner_user_id, workflowStatus: s.workflow_status })),
+    positions,
+    allScorecards.map((s) => ({
+      id: s.id,
+      ownerId: s.owner_user_id,
+      positionId: positionOf.get(s.id),
+      workflowStatus: s.workflow_status,
+    })),
     user.id,
   );
   const scorecardById = new Map(allScorecards.map((s) => [s.id, s]));

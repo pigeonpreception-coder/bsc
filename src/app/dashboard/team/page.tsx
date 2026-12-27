@@ -39,8 +39,17 @@ export default async function TeamPage() {
     ),
   ].sort();
 
-  const positionLabel = (p: { job_title: string; office_department_name: string; section_name: string | null }) =>
-    `${p.job_title} — ${p.section_name || p.office_department_name}`;
+  const positionLabel = (p: {
+    position_type: string;
+    job_title: string;
+    office_department_name: string;
+    section_name: string | null;
+  }) =>
+    p.position_type === "board"
+      ? "Board member — approves for the Board"
+      : `${p.job_title} — ${p.section_name || p.office_department_name}`;
+
+  const boardMissing = (positions ?? []).some((p) => p.position_type === "board" && !p.user_id);
 
   const unfilledPositions: UnfilledPosition[] = (positions ?? [])
     .filter((p) => !p.user_id)
@@ -52,6 +61,13 @@ export default async function TeamPage() {
   return (
     <div className="mx-auto max-w-2xl space-y-6">
       <h1 className="text-xl font-semibold text-navy">Team</h1>
+
+      {boardMissing && (
+        <p className="rounded-lg border border-amber-200 bg-amber-50 p-4 text-sm text-amber-800">
+          No board member is set up yet, so whoever reports to the Board can&apos;t submit their scorecard. Add a board member
+          below (the Viewer role is enough) and choose the position &ldquo;Board member — approves for the Board&rdquo;.
+        </p>
+      )}
 
       <div className="rounded-lg border border-gray-200 bg-white p-6">
         <h2 className="text-sm font-semibold text-navy">Team members</h2>

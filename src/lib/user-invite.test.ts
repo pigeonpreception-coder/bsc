@@ -3,7 +3,10 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 type Row = Record<string, unknown>;
 
 const { state, authAdmin, rpcMock } = vi.hoisted(() => ({
-  state: { insertedRows: {} as Record<string, Row[]> },
+  state: {
+    insertedRows: {} as Record<string, Row[]>,
+    existingProfile: { data: null, error: null } as { data: Row | null; error: { message: string } | null },
+  },
   authAdmin: {
     inviteUserByEmail: vi.fn(),
     deleteUser: vi.fn(),
@@ -16,6 +19,7 @@ vi.mock("@/lib/supabase/admin", () => ({
     auth: { admin: authAdmin },
     rpc: rpcMock,
     from: (table: string) => ({
+      select: () => ({ eq: () => ({ maybeSingle: async () => state.existingProfile }) }),
       insert: async (row: Row) => {
         (state.insertedRows[table] ??= []).push(row);
         return { error: null };
@@ -29,6 +33,7 @@ const { inviteUserAccount } = await import("./user-invite");
 describe("inviteUserAccount", () => {
   beforeEach(() => {
     state.insertedRows = {};
+    state.existingProfile = { data: null, error: null };
     authAdmin.inviteUserByEmail.mockReset();
     authAdmin.deleteUser.mockReset();
     rpcMock.mockReset();
@@ -114,9 +119,71 @@ describe("inviteUserAccount", () => {
     ).rejects.toThrow("Could not send the invite. Check the email address and try again.");
   });
 
-  it("rolls back the auth user if the provisioning RPC fails", async () => {
+  describe("when Supabase returns a user who already has a profile (an earlier invite not accepted yet)", () => {
+    const params = { email: "p@example.com", fullName: "P", role: "manager" as const, tenantId: "tenant-1", origin: null };
+
+    beforeEach(() => {
+      authAdmin.inviteUserByEmail.mockResolvedValue({ data: { user: { id: "user-7" } }, error: null });
+    });
+
+    it("counts as a resend in the caller's own tenant, changing nothing and reporting the role they have", async () => {
+      state.existingProfile = { data: { tenant_id: "tenant-1", role: "staff" }, error: null };
+
+      expect(await inviteUserAccount(params)).toEqual({ id: "user-7", existingRole: "staff" });
+      expect(rpcMock).not.toHaveBeenCalled();
+      expect(authAdmin.deleteUser).not.toHaveBeenCalled();
+      expect(state.insertedRows).toEqual({});
+    });
+
+    it("gives the neutral message for a profile in another tenant and leaves that account alone", async () => {
+      state.existingProfile = { data: { tenant_id: "tenant-2", role: "staff" }, error: null };
+
+      await expect(inviteUserAccount(params)).rejects.toThrow(
+        "Could not send the invite. Check the email address and try again.",
+      );
+      expect(rpcMock).not.toHaveBeenCalled();
+      expect(authAdmin.deleteUser).not.toHaveBeenCalled();
+    });
+
+    it("stops without provisioning or deleting anything if the profile can't be looked up", async () => {
+      state.existingProfile = { data: null, error: { message: "timeout" } };
+
+      await expect(inviteUserAccount(params)).rejects.toBeTruthy();
+      expect(rpcMock).not.toHaveBeenCalled();
+      expect(authAdmin.deleteUser).not.toHaveBeenCalled();
+    });
+
+    it("keeps the login when a simultaneous request created the profile first", async () => {
+      rpcMock.mockResolvedValue({ data: null, error: { code: "23505", message: "duplicate key value" } });
+
+      await expect(inviteUserAccount(params)).rejects.toThrow("Could not send the invite.");
+      expect(authAdmin.deleteUser).not.toHaveBeenCalled();
+    });
+
+    it("keeps the login when that simultaneous request took the last seat", async () => {
+      rpcMock.mockImplementation(async () => {
+        state.existingProfile = { data: { id: "user-7" }, error: null };
+        return { data: null, error: { code: "P0001", message: "SEAT_LIMIT_REACHED:10" } };
+      });
+
+      await expect(inviteUserAccount(params)).rejects.toThrow("allows up to 10 users");
+      expect(authAdmin.deleteUser).not.toHaveBeenCalled();
+    });
+
+    it("keeps the login when it can't check whether the profile exists by now", async () => {
+      rpcMock.mockImplementation(async () => {
+        state.existingProfile = { data: null, error: { message: "timeout" } };
+        return { data: null, error: { message: "TENANT_NOT_FOUND" } };
+      });
+
+      await expect(inviteUserAccount(params)).rejects.toBeTruthy();
+      expect(authAdmin.deleteUser).not.toHaveBeenCalled();
+    });
+  });
+
+  it("rolls back a login that had no profile if the provisioning RPC fails", async () => {
     authAdmin.inviteUserByEmail.mockResolvedValue({ data: { user: { id: "user-3" } }, error: null });
-    rpcMock.mockResolvedValue({ data: null, error: { message: "duplicate key value violates unique constraint" } });
+    rpcMock.mockResolvedValue({ data: null, error: { message: "TENANT_NOT_FOUND" } });
 
     await expect(
       inviteUserAccount({ email: "y@example.com", fullName: null, role: "viewer", tenantId: "t", origin: null }),

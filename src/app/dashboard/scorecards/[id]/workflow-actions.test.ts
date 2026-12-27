@@ -11,6 +11,8 @@ const {
   versionInsertMock,
   adminsResolverMock,
   recipientsResolverMock,
+  activeApproversMock,
+  unreadNotificationsMock,
 } = vi.hoisted(() => ({
   getCurrentUserMock: vi.fn(),
   writeAuditLogMock: vi.fn(),
@@ -22,6 +24,8 @@ const {
   versionInsertMock: vi.fn(),
   adminsResolverMock: vi.fn(),
   recipientsResolverMock: vi.fn(),
+  activeApproversMock: vi.fn(),
+  unreadNotificationsMock: vi.fn(),
 }));
 
 vi.mock("@/lib/auth", () => ({ getCurrentUser: getCurrentUserMock }));
@@ -48,14 +52,30 @@ vi.mock("@/lib/supabase/admin", () => ({
         return { insert: (values: unknown) => versionInsertMock(values) };
       }
       if (table === "users") {
-        const chain: { eq: () => typeof chain; in: (col: string, vals: unknown[]) => typeof chain; then: (r: (v: unknown) => void) => void; _inVals?: unknown[] } = {
-          eq: () => chain,
+        const chain: {
+          eq: (col: string) => typeof chain;
+          in: (col: string, vals: unknown[]) => typeof chain;
+          then: (r: (v: unknown) => void) => void;
+          _inVals?: unknown[];
+          _byStatus?: boolean;
+        } = {
+          eq: (col) => {
+            if (col === "status") chain._byStatus = true;
+            return chain;
+          },
           in: (_col, vals) => {
             chain._inVals = vals;
             return chain;
           },
-          then: (resolve) => resolve(chain._inVals ? recipientsResolverMock(chain._inVals) : adminsResolverMock()),
+          then: (resolve) => {
+            if (!chain._inVals) return resolve(adminsResolverMock());
+            resolve(chain._byStatus ? activeApproversMock(chain._inVals) : recipientsResolverMock(chain._inVals));
+          },
         };
+        return { select: () => chain };
+      }
+      if (table === "notifications") {
+        const chain = { eq: () => chain, then: (resolve: (v: unknown) => void) => resolve(unreadNotificationsMock()) };
         return { select: () => chain };
       }
       throw new Error(`Unexpected table "${table}" in this test's fake client`);
@@ -103,6 +123,8 @@ beforeEach(() => {
   rowsSelectMock.mockReset().mockResolvedValue({ data: [{ id: "row-1", kpi: "Revenue", strategic_objective: "Grow" }] });
   versionInsertMock.mockReset().mockResolvedValue({ error: null });
   adminsResolverMock.mockReset().mockReturnValue({ data: [{ id: "admin-1" }] });
+  activeApproversMock.mockReset().mockImplementation((ids: string[]) => ({ data: ids.map((id) => ({ id })), error: null }));
+  unreadNotificationsMock.mockReset().mockReturnValue({ data: [] });
   recipientsResolverMock.mockReset().mockImplementation((ids: string[]) => ({ data: ids.map((id) => ({ id, email: `${id}@b.com` })) }));
 });
 
@@ -138,11 +160,42 @@ describe("agreeAndSubmitScorecard", () => {
     expect(createNotificationMock).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ type: "bsc_pending_manager_review", userId: "manager-1" }));
   });
 
-  it("notifies company_admins when the hierarchy can't be resolved", async () => {
+  it("refuses to submit when the hierarchy can't be resolved, and notifies company_admins", async () => {
     resolveApprovalChainMock.mockResolvedValue(blockedChain);
     getCurrentUserMock.mockResolvedValue(owner);
-    await agreeAndSubmitScorecard("scorecard-1");
+    await expect(agreeAndSubmitScorecard("scorecard-1")).rejects.toThrow("no manager configured");
+    expect(scorecardUpdateMock).not.toHaveBeenCalled();
+    expect(versionInsertMock).not.toHaveBeenCalled();
     expect(createNotificationMock).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ type: "approval_hierarchy_not_configured", userId: "admin-1" }));
+  });
+
+  it("does not notify an admin again who has not read the previous notification", async () => {
+    adminsResolverMock.mockReturnValue({ data: [{ id: "admin-1" }, { id: "admin-2" }] });
+    unreadNotificationsMock.mockReturnValue({ data: [{ user_id: "admin-1" }] });
+    resolveApprovalChainMock.mockResolvedValue(blockedChain);
+    getCurrentUserMock.mockResolvedValue(owner);
+    await expect(agreeAndSubmitScorecard("scorecard-1")).rejects.toThrow("no manager configured");
+    expect(createNotificationMock).toHaveBeenCalledTimes(1);
+    expect(createNotificationMock).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ userId: "admin-2" }));
+  });
+
+  it.each(["manager-1", "dh-1"])("refuses to submit while the account of approver %s is not active", async (inactive) => {
+    activeApproversMock.mockImplementation((ids: string[]) => ({ data: ids.filter((id) => id !== inactive).map((id) => ({ id })), error: null }));
+    getCurrentUserMock.mockResolvedValue(owner);
+    await expect(agreeAndSubmitScorecard("scorecard-1")).rejects.toThrow("is not active");
+    expect(scorecardUpdateMock).not.toHaveBeenCalled();
+    expect(createNotificationMock).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ type: "approval_hierarchy_not_configured" }));
+  });
+
+  it("asks for the approvers of this scorecard, and records it when one person gives both approvals", async () => {
+    resolveApprovalChainMock.mockResolvedValue({ ...resolvedChain, finalApproverId: "manager-1", sameApprover: true });
+    getCurrentUserMock.mockResolvedValue(owner);
+    await agreeAndSubmitScorecard("scorecard-1");
+    expect(resolveApprovalChainMock).toHaveBeenCalledWith(expect.anything(), "tenant-1", { id: "scorecard-1", ownerId: "owner-1" });
+    expect(writeAuditLogMock).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ new_value: { workflow_status: "pending_manager_review", same_approver: true } }),
+    );
   });
 });
 

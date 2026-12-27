@@ -1,8 +1,10 @@
+import * as Sentry from "@sentry/nextjs";
 import { NextRequest, NextResponse } from "next/server";
 import { createAdminClient } from "@/lib/supabase/admin";
+import { errorMessage } from "@/lib/tasks";
 import { isValidCronRequest } from "@/lib/cron-auth";
 import { mapWithConcurrency } from "@/lib/concurrency";
-import { resolveApprovalChainFromPositions, type OrgPositionLite } from "@/lib/approval-hierarchy";
+import { loadApprovalPositions, loadScorecardPositions, resolveApprovalChainFromPositions } from "@/lib/approval-hierarchy";
 import { createNotification } from "@/lib/notifications";
 import { daysSince, classifyReviewAge } from "@/lib/sla";
 
@@ -26,26 +28,33 @@ export async function POST(request: NextRequest) {
   }
 
   const supabase = createAdminClient();
-  const { data: tenants } = await supabase.from("tenants").select("id").eq("onboarding_completed", true);
+  const { data: tenants, error: tenantsError } = await supabase
+    .from("tenants")
+    .select("id")
+    .eq("onboarding_completed", true)
+    .eq("license_status", "active");
+  if (tenantsError) {
+    Sentry.captureException(tenantsError, { extra: { context: "sla-reminders tenant list" } });
+    return NextResponse.json({ ok: false, error: "Could not load tenants" }, { status: 500 });
+  }
 
-  const results = await mapWithConcurrency(tenants ?? [], TENANT_CONCURRENCY, async (tenant) => {
+  const results = await mapWithConcurrency(tenants, TENANT_CONCURRENCY, async (tenant) => {
     try {
-      const [{ data: scorecards }, { data: positions }] = await Promise.all([
+      const [{ data: scorecards, error: scorecardsError }, positions] = await Promise.all([
         supabase
           .from("scorecards")
           .select("id, name, owner_user_id, workflow_status, agreed_at, first_approved_at")
           .eq("tenant_id", tenant.id)
           .in("workflow_status", ["pending_manager_review", "pending_final_review"]),
-        supabase
-          .from("org_positions")
-          .select("id, user_id, reports_to_id, position_type")
-          .eq("tenant_id", tenant.id),
+        loadApprovalPositions(supabase, tenant.id),
       ]);
+      if (scorecardsError) throw scorecardsError;
+      const positionOf = await loadScorecardPositions(supabase, tenant.id, scorecards.map((s) => s.id));
 
       let reminders = 0;
       let escalations = 0;
 
-      for (const scorecard of scorecards ?? []) {
+      for (const scorecard of scorecards) {
         if (!scorecard.owner_user_id) continue;
 
         const waitingSince =
@@ -55,14 +64,17 @@ export async function POST(request: NextRequest) {
         const status = classifyReviewAge(daysSince(waitingSince));
         if (status === "ok") continue;
 
-        const chain = resolveApprovalChainFromPositions((positions ?? []) as OrgPositionLite[], scorecard.owner_user_id);
-        if (chain.blockedReason) continue;
-
         if (status === "reminder") {
+          const chain = resolveApprovalChainFromPositions(positions, scorecard.owner_user_id, positionOf.get(scorecard.id));
           const approverId = scorecard.workflow_status === "pending_manager_review" ? chain.firstApproverId : chain.finalApproverId;
+          // Nobody holds the approver's position (any more): like an inactive
+          // approver, left to the escalation below
           if (!approverId) continue;
 
-          const { data: approver } = await supabase.from("users").select("email").eq("id", approverId).maybeSingle();
+          const { data: approver } = await supabase.from("users").select("email, status").eq("id", approverId).maybeSingle();
+          // Nobody to remind: the escalation below reaches the admins once it is overdue
+          if (approver && approver.status !== "active") continue;
+
           await createNotification(supabase, {
             tenantId: tenant.id,
             userId: approverId,
@@ -77,8 +89,11 @@ export async function POST(request: NextRequest) {
             .from("users")
             .select("id, email")
             .eq("tenant_id", tenant.id)
-            .eq("role", "company_admin");
-          await mapWithConcurrency(admins ?? [], NOTIFICATION_CONCURRENCY, (admin) =>
+            .eq("role", "company_admin")
+            .eq("status", "active");
+          if (!admins || admins.length === 0) continue;
+
+          await mapWithConcurrency(admins, NOTIFICATION_CONCURRENCY, (admin) =>
             createNotification(supabase, {
               tenantId: tenant.id,
               userId: admin.id,
@@ -94,11 +109,14 @@ export async function POST(request: NextRequest) {
 
       return { tenant_id: tenant.id, reminders, escalations };
     } catch (err) {
-      return { tenant_id: tenant.id, reminders: 0, escalations: 0, error: String(err) };
+      Sentry.captureException(err, { extra: { context: "sla-reminders", tenantId: tenant.id } });
+      return { tenant_id: tenant.id, reminders: 0, escalations: 0, error: errorMessage(err) };
     }
   });
 
-  return NextResponse.json({ ok: true, results });
+  // Not a 200 when any tenant failed, so the run shows as failed in Vercel.
+  const ok = results.every((r) => !("error" in r));
+  return NextResponse.json({ ok, results }, { status: ok ? 200 : 500 });
 }
 
 // Vercel Cron always invokes via GET.

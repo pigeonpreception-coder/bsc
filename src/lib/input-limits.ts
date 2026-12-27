@@ -1,3 +1,5 @@
+import { UserError } from "@/lib/user-error";
+
 // Server Actions otherwise accept free text up to Next's ~1MB request-body
 // cap. These values get stored and then re-emitted into emails, SMS,
 // notifications, AI prompts, exported documents and audit snapshots, so an
@@ -15,6 +17,6 @@ export const TEXT_LIMITS = {
 
 export function assertMaxLength(value: string, max: number, label: string): void {
   if (value.length > max) {
-    throw new Error(`${label} is too long (maximum ${max} characters).`);
+    throw new UserError(`${label} is too long (maximum ${max} characters).`);
   }
 }

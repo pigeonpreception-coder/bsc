@@ -3,6 +3,7 @@
 import { useState, useTransition } from "react";
 import { useRouter } from "next/navigation";
 import { enrollMfaFactor, verifyMfaEnrollment, unenrollMfaFactor } from "./actions";
+import { actionErrorMessage } from "@/lib/user-error";
 
 type Factor = {
   id: string;
@@ -29,7 +30,7 @@ export default function MfaEnrollmentPanel({ initialFactors }: { initialFactors:
         const result = await enrollMfaFactor();
         setEnrollment(result);
       } catch (err) {
-        setError(err instanceof Error ? err.message : "Could not start enrollment. Please try again.");
+        setError(actionErrorMessage(err, "Could not start enrollment. Please try again."));
       }
     });
   };
@@ -45,7 +46,7 @@ export default function MfaEnrollmentPanel({ initialFactors }: { initialFactors:
         setEnrollment(null);
         router.refresh();
       } catch (err) {
-        setError(err instanceof Error ? err.message : "That code didn't work. Please try again.");
+        setError(actionErrorMessage(err, "That code didn't work. Please try again."));
       }
     });
   };
@@ -57,7 +58,7 @@ export default function MfaEnrollmentPanel({ initialFactors }: { initialFactors:
         await unenrollMfaFactor(factorId);
         router.refresh();
       } catch (err) {
-        setError(err instanceof Error ? err.message : "Could not remove this device. Please try again.");
+        setError(actionErrorMessage(err, "Could not remove this device. Please try again."));
       }
     });
   };

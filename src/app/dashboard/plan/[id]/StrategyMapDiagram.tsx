@@ -85,16 +85,17 @@ export default function StrategyMapDiagram({ view }: { view: StrategyMapView }) 
 
           // Lateral — a shallow arc that stays within this row's own
           // vertical footprint (§9), so it can never cross a vertical line.
-          const [left, right] = from.x <= to.x ? [from, to] : [to, from];
-          const x1 = left.x + BOX_W;
-          const y1 = left.y + BOX_H / 2;
-          const x2 = right.x;
-          const y2 = right.y + BOX_H / 2;
+          // Drawn from cause to effect, whichever of the two is on the left.
+          const pointsRight = from.x <= to.x;
+          const x1 = pointsRight ? from.x + BOX_W : from.x;
+          const y1 = from.y + BOX_H / 2;
+          const x2 = pointsRight ? to.x : to.x + BOX_W;
+          const y2 = to.y + BOX_H / 2;
           const midX = (x1 + x2) / 2;
           return (
             <path
               key={i}
-              d={`M ${x1} ${y1} Q ${midX} ${left.y} ${x2} ${y2}`}
+              d={`M ${x1} ${y1} Q ${midX} ${from.y} ${x2} ${y2}`}
               stroke="#C9A84C"
               strokeWidth={1.5}
               fill="none"

@@ -1,5 +1,6 @@
 import "server-only";
 import { createAnthropicClient, CLAUDE_MODEL, friendlyAnthropicError } from "@/lib/anthropic";
+import { withObjectiveWeights } from "@/lib/objective-weights";
 
 /**
  * Single source of truth for the platform-standard 14-column BSC template
@@ -61,12 +62,19 @@ const SCORECARD_TOOL = {
             objective_weight: {
               type: "number",
               description:
-                "This objective's share within its perspective (%); objective weights sum to 100 within each perspective",
+                "This objective's share within its perspective (%); objective weights sum to 100 within each perspective. An objective with several KPIs has one row per KPI: repeat its full weight on each, don't divide it",
             },
             kpi: { type: "string" },
-            unit: { type: "string" },
+            unit: {
+              type: "string",
+              description: "Unit of the target, including any currency and scale, e.g. '%', 'days', 'RWF million'",
+            },
             baseline: { type: "string" },
-            target: { type: "string" },
+            target: {
+              type: "string",
+              description:
+                "A plain number only, e.g. '95' or '1200'. Put the unit, currency and scale in unit, and leave out dates and other words",
+            },
             measurement_frequency: { type: "string", description: "Quarterly, Annually, Monthly, etc." },
             lower_is_better: {
               type: "boolean",
@@ -94,17 +102,24 @@ const SCORECARD_TOOL = {
   },
 };
 
+// For one call, its retries included. The setup wizard starts its last calls
+// 200 seconds into a request that the platform stops after 300.
+const GENERATION_TIMEOUT_MS = 80_000;
+
 export async function generateRows(prompt: string): Promise<ScorecardRowInput[]> {
   const anthropic = createAnthropicClient();
   let response;
   try {
-    response = await anthropic.messages.create({
-      model: CLAUDE_MODEL,
-      max_tokens: 4096,
-      tools: [SCORECARD_TOOL],
-      tool_choice: { type: "tool", name: "submit_scorecard" },
-      messages: [{ role: "user", content: prompt }],
-    });
+    response = await anthropic.messages.create(
+      {
+        model: CLAUDE_MODEL,
+        max_tokens: 4096,
+        tools: [SCORECARD_TOOL],
+        tool_choice: { type: "tool", name: "submit_scorecard" },
+        messages: [{ role: "user", content: prompt }],
+      },
+      { signal: AbortSignal.timeout(GENERATION_TIMEOUT_MS) },
+    );
   } catch (err) {
     throw friendlyAnthropicError(err);
   }
@@ -117,7 +132,7 @@ export async function generateRows(prompt: string): Promise<ScorecardRowInput[]>
 }
 
 export function rowsToInsert(rows: ScorecardRowInput[], scorecardId: string, tenantId: string) {
-  return rows.map((r, i) => ({
+  return withObjectiveWeights(rows).map((r, i) => ({
     scorecard_id: scorecardId,
     tenant_id: tenantId,
     perspective: r.perspective,

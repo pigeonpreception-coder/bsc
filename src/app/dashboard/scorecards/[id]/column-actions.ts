@@ -7,6 +7,7 @@ import { getCurrentUser } from "@/lib/auth";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { FIXED_COLUMN_ORDER } from "@/lib/scorecard";
 import { writeAuditLog } from "@/lib/audit-log";
+import { UserError } from "@/lib/user-error";
 
 const FIXED_ORDERS = Object.values(FIXED_COLUMN_ORDER).sort((a, b) => a - b);
 
@@ -18,7 +19,7 @@ const FIXED_ORDERS = Object.values(FIXED_COLUMN_ORDER).sort((a, b) => a - b);
 export async function addScorecardColumn(scorecardId: string, insertBeforeOrder?: number) {
   const user = await getCurrentUser();
   if (!user || user.role !== "company_admin" || !user.tenant_id)
-    throw new Error("Not authorized");
+    throw new UserError("Not authorized");
 
   // scorecard_columns/scorecard_cell_values are service-role-write-only (see
   // 0036_lock_down_strategic_plans_and_scorecard_design.sql) — the
@@ -36,7 +37,7 @@ export async function addScorecardColumn(scorecardId: string, insertBeforeOrder?
     .eq("id", scorecardId)
     .eq("tenant_id", user.tenant_id)
     .maybeSingle();
-  if (!scorecard) throw new Error("Not authorized");
+  if (!scorecard) throw new UserError("Not authorized");
 
   const { data: existing } = await supabase
     .from("scorecard_columns")
@@ -49,7 +50,7 @@ export async function addScorecardColumn(scorecardId: string, insertBeforeOrder?
 
   const unfinished = columns.find((c) => c.column_label === "New Column");
   if (unfinished) {
-    throw new Error('Rename the "New Column" you already added before adding another one.');
+    throw new UserError('Rename the "New Column" you already added before adding another one.');
   }
 
   const allOrders = [...FIXED_ORDERS, ...columns.map((c) => c.column_order)].sort((a, b) => a - b);
@@ -93,7 +94,7 @@ export async function addScorecardColumn(scorecardId: string, insertBeforeOrder?
 export async function deleteScorecardColumn(columnId: string) {
   const user = await getCurrentUser();
   if (!user || user.role !== "company_admin")
-    throw new Error("Not authorized");
+    throw new UserError("Not authorized");
 
   // scorecard_columns/scorecard_cell_values are service-role-write-only (see
   // 0036_lock_down_strategic_plans_and_scorecard_design.sql) — the
@@ -106,7 +107,7 @@ export async function deleteScorecardColumn(columnId: string) {
     .eq("id", columnId)
     .single();
   if (!col || col.tenant_id !== user.tenant_id)
-    throw new Error("Not authorized");
+    throw new UserError("Not authorized");
 
   // Delete cell values for this column (cascade should handle, but be explicit)
   await supabase
@@ -139,7 +140,7 @@ export async function renameScorecardColumn(
   assertMaxLength(newLabel, TEXT_LIMITS.shortLabel, "Column name");
   const user = await getCurrentUser();
   if (!user || user.role !== "company_admin")
-    throw new Error("Not authorized");
+    throw new UserError("Not authorized");
 
   // scorecard_columns/scorecard_cell_values are service-role-write-only (see
   // 0036_lock_down_strategic_plans_and_scorecard_design.sql) — the
@@ -152,7 +153,7 @@ export async function renameScorecardColumn(
     .eq("id", columnId)
     .single();
   if (!col || col.tenant_id !== user.tenant_id)
-    throw new Error("Not authorized");
+    throw new UserError("Not authorized");
 
   const { error } = await supabase
     .from("scorecard_columns")
@@ -181,8 +182,8 @@ export async function updateCellValue(
 ) {
   assertMaxLength(value, TEXT_LIMITS.longText, "Value");
   const user = await getCurrentUser();
-  if (!user || !user.tenant_id) throw new Error("Not authorized");
-  if (user.role !== "company_admin") throw new Error("Not authorized");
+  if (!user || !user.tenant_id) throw new UserError("Not authorized");
+  if (user.role !== "company_admin") throw new UserError("Not authorized");
 
   // scorecard_columns/scorecard_cell_values are service-role-write-only (see
   // 0036_lock_down_strategic_plans_and_scorecard_design.sql) — the
@@ -201,7 +202,7 @@ export async function updateCellValue(
     .eq("scorecard_id", scorecardId)
     .eq("tenant_id", user.tenant_id)
     .maybeSingle();
-  if (!column) throw new Error("Not authorized");
+  if (!column) throw new UserError("Not authorized");
 
   const { data: row } = await supabase
     .from("scorecard_rows")
@@ -210,7 +211,7 @@ export async function updateCellValue(
     .eq("scorecard_id", scorecardId)
     .eq("tenant_id", user.tenant_id)
     .maybeSingle();
-  if (!row) throw new Error("Not authorized");
+  if (!row) throw new UserError("Not authorized");
 
   const { error } = await supabase.from("scorecard_cell_values").upsert(
     {

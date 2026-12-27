@@ -13,7 +13,12 @@ vi.mock("@sentry/nextjs", () => ({ captureException: captureExceptionMock }));
 const { createNotification } = await import("./notifications");
 
 function fakeClient(
-  options: { insertError?: unknown; emailNotificationsEnabled?: boolean | null; smsNotificationsEnabled?: boolean | null } = {},
+  options: {
+    insertError?: unknown;
+    emailNotificationsEnabled?: boolean | null;
+    smsNotificationsEnabled?: boolean | null;
+    status?: string;
+  } = {},
 ) {
   const insert = vi.fn().mockResolvedValue({ error: options.insertError ?? null });
   const recipientRowIsNull = options.emailNotificationsEnabled === null || options.smsNotificationsEnabled === null;
@@ -23,6 +28,7 @@ function fakeClient(
       : {
           email_notifications_enabled: options.emailNotificationsEnabled ?? true,
           sms_notifications_enabled: options.smsNotificationsEnabled ?? false,
+          status: options.status ?? "active",
         },
     error: null,
   });
@@ -187,6 +193,41 @@ describe("createNotification", () => {
 
       expect(maybeSingle).not.toHaveBeenCalled();
       expect(sendNotificationEmailMock).toHaveBeenCalled();
+    });
+  });
+
+  describe("inactive recipient", () => {
+    it.each(["suspended", "deactivated"])("writes the in-app row but sends nothing to a %s user", async (status) => {
+      const { client, insert } = fakeClient({ status, smsNotificationsEnabled: true });
+
+      await createNotification(client, {
+        tenantId: "tenant-1",
+        userId: "user-1",
+        type: "bsc_pending_manager_review",
+        message: "A scorecard is waiting for your review.",
+        email: { to: "user@example.com", subject: "Subject" },
+        sms: { to: "+15551234567" },
+      });
+
+      expect(insert).toHaveBeenCalled();
+      expect(sendNotificationEmailMock).not.toHaveBeenCalled();
+      expect(sendNotificationSmsMock).not.toHaveBeenCalled();
+    });
+
+    it("still tells them that their account status changed", async () => {
+      const { client } = fakeClient({ status: "deactivated" });
+
+      await createNotification(client, {
+        tenantId: "tenant-1",
+        userId: "user-1",
+        type: "account_status_changed",
+        message: "Your account has been deactivated.",
+        email: { to: "user@example.com", subject: "Account status changed" },
+        sms: { to: "+15551234567" },
+      });
+
+      expect(sendNotificationEmailMock).toHaveBeenCalled();
+      expect(sendNotificationSmsMock).toHaveBeenCalled();
     });
   });
 

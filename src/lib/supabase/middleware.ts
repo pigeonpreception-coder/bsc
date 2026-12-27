@@ -17,6 +17,21 @@ export function isPublicPath(pathname: string): boolean {
 type Aal = { currentLevel: string | null; nextLevel: string | null } | null;
 
 /**
+ * Replaces the library's nextLevel, which it reads from the factor list in the
+ * browser's cookie: that copy is out of date after an admin resets someone's
+ * MFA, and its owner can edit it. `factors` must come from getUser(), which
+ * asks the Auth server. Only TOTP counts, as on the challenge page.
+ */
+export function assuranceFromServerFactors(
+  aal: Aal,
+  factors: { factor_type: string; status: string }[] | undefined,
+): Aal {
+  if (!aal) return aal;
+  const enrolled = (factors ?? []).some((f) => f.factor_type === "totp" && f.status === "verified");
+  return { currentLevel: aal.currentLevel, nextLevel: enrolled ? "aal2" : aal.currentLevel };
+}
+
+/**
  * True once a user has a verified TOTP factor but hasn't cleared the
  * challenge for *this* session yet (currentLevel stays aal1 until they do).
  * A user with no factor at all also sits at nextLevel aal1, not aal2, so
@@ -36,6 +51,9 @@ export function needsMfaChallenge(aal: Aal): boolean {
  */
 export function needsMandatoryMfaEnrollment(role: string | null, aal: Aal, pathname: string): boolean {
   if (pathname === "/account") return false;
+  // "/" only redirects onward, and it is where a blocked user is signed out;
+  // sending an unenrolled admin of a suspended tenant to /account would loop.
+  if (pathname === "/") return false;
   if (aal?.nextLevel !== "aal1") return false;
   return role === "company_admin" || role === "super_admin";
 }
@@ -83,7 +101,8 @@ export async function updateSession(request: NextRequest) {
   }
 
   if (user && !isPublicPath(request.nextUrl.pathname)) {
-    const { data: aal } = await supabase.auth.mfa.getAuthenticatorAssuranceLevel();
+    const { data: cookieAal } = await supabase.auth.mfa.getAuthenticatorAssuranceLevel();
+    const aal = assuranceFromServerFactors(cookieAal, user.factors);
 
     if (needsMfaChallenge(aal)) {
       const url = request.nextUrl.clone();

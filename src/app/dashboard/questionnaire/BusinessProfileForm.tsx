@@ -9,6 +9,9 @@ import SupportingDocumentsList, { type SupportingDocument } from "./SupportingDo
 import StatusRowList, { type StatusRowEntry } from "./StatusRowList";
 import { INDUSTRIES, SECTORS, PRODUCT_SERVICE_STATUS_OPTIONS, IMPORTANCE_STATUS_OPTIONS } from "./constants";
 import { saveBusinessProfileDraft, type BusinessProfileDraft } from "./actions";
+import { createDraftSaver } from "./draft-saver";
+import { computePeriodEnd, isMonthInPlanPeriod, planCalendarYears } from "@/lib/plan-period";
+import { actionErrorMessage } from "@/lib/user-error";
 
 const inputClass =
   "mt-1 w-full rounded-md border border-gray-300 px-3 py-2 text-sm focus:border-gold focus:outline-none focus:ring-1 focus:ring-gold";
@@ -34,8 +37,7 @@ export default function BusinessProfileForm({
   initialData: InitialProfileData;
   initialLastSavedAt: string | null;
 }) {
-  const planIdRef = useRef(initialPlanId);
-  const [vision, setVision] = useState(initialData.vision ?? "");
+  const [vision,setVision] = useState(initialData.vision ?? "");
   const [mission, setMission] = useState(initialData.mission ?? "");
   const [values, setValues] = useState<CascadingEntry[]>(
     initialData.values && initialData.values.length > 0 ? initialData.values : [],
@@ -128,37 +130,47 @@ export default function BusinessProfileForm({
     draftRef.current = buildDraft();
   });
 
+  const [draftSaver] = useState(() =>
+    createDraftSaver(saveBusinessProfileDraft, {
+      planId: initialPlanId,
+      lastSavedAt: initialLastSavedAt,
+      draft: buildDraft(),
+    }),
+  );
+
   const save = useCallback(async () => {
     setIsSaving(true);
     setSaveError(null);
     try {
-      const result = await saveBusinessProfileDraft(planIdRef.current, draftRef.current);
-      planIdRef.current = result.planId;
-      setLastSavedAt(new Date().toISOString());
+      const result = await draftSaver.save(() => draftRef.current);
+      setLastSavedAt(result.lastSavedAt);
     } catch (err) {
-      setSaveError(err instanceof Error ? err.message : "Failed to save. Please try again.");
+      setSaveError(actionErrorMessage(err, "Failed to save. Please try again."));
     } finally {
       setIsSaving(false);
     }
-  }, []);
+  }, [draftSaver]);
 
   useEffect(() => {
-    const interval = setInterval(() => save(), 60000);
+    const interval = setInterval(() => {
+      if (draftSaver.hasChanges(draftRef.current)) save();
+    }, 60000);
     return () => clearInterval(interval);
-  }, [save]);
+  }, [draftSaver, save]);
 
   // ─── Validation ──────────────────────────────────────────
   const industryValid = industry.trim().length > 0 && (industry !== "Others" || industryOther.trim().length > 0);
   const sectorValid = sector.trim().length > 0 && (sector !== "Others" || sectorOther.trim().length > 0);
   const websiteValid = websiteUrl.trim().length === 0 || /^https?:\/\//i.test(websiteUrl.trim());
 
-  const fyStartYear = financialYearStart ? new Date(`${financialYearStart}T00:00:00Z`).getUTCFullYear() : null;
-  const validVisionYears =
-    fyStartYear && planDurationYears
-      ? Array.from({ length: planDurationYears }, (_, i) => fyStartYear + i)
-      : [];
-  const visionYearValid =
-    !!visionMonth && !!visionYear && validVisionYears.includes(Number(visionYear));
+  const periodEnd = computePeriodEnd(financialYearStart, planDurationYears ?? 0);
+  const validVisionYears = planCalendarYears(financialYearStart, planDurationYears ?? 0);
+  const visionDateValid =
+    !!visionMonth &&
+    !!visionYear &&
+    isMonthInPlanPeriod(`${visionYear}-${visionMonth}`, financialYearStart, planDurationYears ?? 0);
+  // "MM/YYYY", the order of the two dropdowns.
+  const monthLabel = (date: string) => `${date.slice(5, 7)}/${date.slice(0, 4)}`;
 
   const isStatusRowListValid = (rows: StatusRowEntry[], minRows: number) => {
     const firstN = rows.length >= minRows ? rows.slice(0, minRows) : rows;
@@ -180,7 +192,7 @@ export default function BusinessProfileForm({
     businessDirection.trim().length >= 50,
     financialYearStart.trim().length > 0,
     planDurationYears !== null,
-    visionYearValid,
+    visionDateValid,
     isStatusRowListValid(keyCustomers, 3),
     isStatusRowListValid(keyStakeholders, 3),
     isStatusRowListValid(keyProductsServices, 1),
@@ -197,11 +209,10 @@ export default function BusinessProfileForm({
     setContinueError(null);
     startContinuing(async () => {
       try {
-        const result = await saveBusinessProfileDraft(planIdRef.current, buildDraft());
-        planIdRef.current = result.planId;
+        const result = await draftSaver.save(() => draftRef.current);
         router.push(`/dashboard/plan/${result.planId}`);
       } catch (err) {
-        setContinueError(err instanceof Error ? err.message : "Failed to save. Please try again.");
+        setContinueError(actionErrorMessage(err, "Failed to save. Please try again."));
       }
     });
   };
@@ -586,7 +597,7 @@ export default function BusinessProfileForm({
           <label className="block text-sm font-medium text-gray-700">
             By which year do you aim to achieve your company&apos;s vision? <span className="text-red-600">*</span>
           </label>
-          {fyStartYear && planDurationYears ? (
+          {periodEnd ? (
             <>
               <div className="mt-1 flex gap-2">
                 <select
@@ -621,12 +632,12 @@ export default function BusinessProfileForm({
                 </select>
               </div>
               <p className="mt-1 text-xs text-gray-500">
-                Select a year between {validVisionYears[0]} and {validVisionYears[validVisionYears.length - 1]}
+                Select a month between {monthLabel(financialYearStart)} and {monthLabel(periodEnd)}
               </p>
-              {touched.visionYear && !visionYearValid && (
+              {touched.visionYear && !visionDateValid && (
                 <p className="mt-1 text-xs text-red-600">
-                  Your vision achievement year must fall within your {planDurationYears}-year Strategic Plan
-                  period ({validVisionYears[0]} – {validVisionYears[validVisionYears.length - 1]}).
+                  Your vision achievement date must fall within your {planDurationYears}-year Strategic Plan
+                  period ({monthLabel(financialYearStart)} – {monthLabel(periodEnd)}).
                 </p>
               )}
             </>

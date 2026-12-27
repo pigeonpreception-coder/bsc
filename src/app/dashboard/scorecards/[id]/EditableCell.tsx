@@ -1,6 +1,7 @@
 "use client";
 
 import { useState, useTransition } from "react";
+import { actionErrorMessage } from "@/lib/user-error";
 
 const STATUS_COLORS: Record<string, string> = {
   on_track: "bg-green-100 text-green-700",
@@ -66,7 +67,7 @@ export function EditableTextCell({
                 await onSave(localValue);
               } catch (err) {
                 setLocalValue(previous);
-                setError(err instanceof Error ? err.message : "Save failed. Please try again.");
+                setError(actionErrorMessage(err, "Save failed. Please try again."));
               }
             });
           }
@@ -117,7 +118,7 @@ export function EditableSelectCell({
               await onSave(next);
             } catch (err) {
               setLocalValue(previous);
-              setError(err instanceof Error ? err.message : "Save failed. Please try again.");
+              setError(actionErrorMessage(err, "Save failed. Please try again."));
             }
           });
         }}
@@ -175,7 +176,7 @@ export function EditableCheckboxCell({
               await onSave(String(next));
             } catch (err) {
               setLocalChecked(!next);
-              setError(err instanceof Error ? err.message : "Save failed. Please try again.");
+              setError(actionErrorMessage(err, "Save failed. Please try again."));
             }
           });
         }}

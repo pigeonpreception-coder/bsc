@@ -5,6 +5,7 @@ import { getCurrentUser } from "@/lib/auth";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { computePeriodEnd } from "@/lib/plan-period";
 import { isPathOwnedByTenant } from "@/lib/document-extract";
+import { UserError } from "@/lib/user-error";
 import type { CascadingEntry } from "./CascadingList";
 import type { StatusRowEntry } from "./StatusRowList";
 import type { SupportingDocument } from "./SupportingDocumentsList";
@@ -49,14 +50,35 @@ export type BusinessProfileDraft = {
 // limit.
 const MAX_BUSINESS_PROFILE_PAYLOAD_BYTES = 100_000;
 
-export async function saveBusinessProfileDraft(planId: string | null, data: BusinessProfileDraft) {
+const PLAN_STARTED_ELSEWHERE_MESSAGE =
+  "Not saved: your company's strategic plan was already started in another tab or on another device. Copy any text you want to keep, then reload the page to continue with that plan.";
+
+function toIsoTime(value: string): string {
+  const time = Date.parse(value);
+  if (Number.isNaN(time)) throw new Error("Invalid saved-at time.");
+  return new Date(time).toISOString();
+}
+
+/**
+ * basedOn holds the saved-at times the form's answers may be based on: the one
+ * it was loaded with or its last save returned, and those of its own saves
+ * that were never answered (see draft-saver.ts). A save based on anything
+ * older than the stored plan is refused, never merged. savedAt is the time
+ * this save is stored under.
+ */
+export async function saveBusinessProfileDraft(
+  planId: string | null,
+  data: BusinessProfileDraft,
+  basedOn: (string | null)[],
+  savedAt: string,
+): Promise<{ planId: string; lastSavedAt: string }> {
   const user = await getCurrentUser();
   if (!user || user.role !== "company_admin" || !user.tenant_id) {
-    throw new Error("Not authorized");
+    throw new UserError("Not authorized");
   }
 
   if (JSON.stringify(data).length > MAX_BUSINESS_PROFILE_PAYLOAD_BYTES) {
-    throw new Error("This submission is too large. Shorten the text fields and try again.");
+    throw new UserError("This submission is too large. Shorten the text fields and try again.");
   }
 
   // These are client-supplied storage paths, not something re-derived from
@@ -109,38 +131,95 @@ export async function saveBusinessProfileDraft(planId: string | null, data: Busi
     key_stakeholders: data.keyStakeholders,
     key_products_services: data.keyProductsServices,
     additional_info: data.additionalInfo || null,
-    last_saved_at: new Date().toISOString(),
+    last_saved_at: toIsoTime(savedAt),
   };
+  const knownTimes = basedOn.filter((time): time is string => time !== null);
 
-  if (planId) {
-    const { error } = await supabase
+  if (!planId && knownTimes.length > 0) {
+    // This form's first save may have created the plan without the form
+    // hearing back. Then it is that plan, not someone else's.
+    const { data: own, error } = await supabase
       .from("strategic_plans")
-      .update(payload)
-      .eq("id", planId)
-      .eq("tenant_id", user.tenant_id);
+      .select("id")
+      .eq("tenant_id", user.tenant_id)
+      .in("last_saved_at", knownTimes)
+      .limit(1);
     if (error) throw error;
-    revalidatePath("/dashboard/questionnaire");
-    return { planId };
+    planId = own[0]?.id ?? null;
   }
 
-  const { data: tenant } = await supabase
+  if (planId) {
+    // Both conditions are part of the update itself, so nothing can approve
+    // or change the plan between a check and the write.
+    const updateDraft = () =>
+      supabase
+        .from("strategic_plans")
+        .update(payload)
+        .eq("id", planId)
+        .eq("tenant_id", user.tenant_id)
+        .eq("status", "draft");
+    let updated: { id: string }[] = [];
+    if (knownTimes.length > 0) {
+      const { data, error } = await updateDraft().in("last_saved_at", knownTimes).select("id");
+      if (error) throw error;
+      updated = data;
+    }
+    if (updated.length === 0 && basedOn.includes(null)) {
+      const { data, error } = await updateDraft().is("last_saved_at", null).select("id");
+      if (error) throw error;
+      updated = data;
+    }
+
+    if (updated.length === 0) {
+      const { data: current, error: currentError } = await supabase
+        .from("strategic_plans")
+        .select("status")
+        .eq("id", planId)
+        .eq("tenant_id", user.tenant_id)
+        .maybeSingle();
+      if (currentError) throw currentError;
+      throw new UserError(
+        current?.status === "draft"
+          ? "Not saved: these answers were changed in another tab or on another device after you opened this page. Copy any text you want to keep, then reload the page."
+          : "Not saved: this strategic plan is no longer a draft, so these answers can't be changed. Please reload the page.",
+      );
+    }
+
+    revalidatePath("/dashboard/questionnaire");
+    return { planId, lastSavedAt: payload.last_saved_at };
+  }
+
+  // This form loaded before the company had a plan. If there is one now, its
+  // answers must not be replaced by this form's, which never saw them.
+  const { data: existingPlans, error: existingError } = await supabase
+    .from("strategic_plans")
+    .select("id")
+    .eq("tenant_id", user.tenant_id)
+    .limit(1);
+  if (existingError) throw existingError;
+  if (existingPlans.length > 0) throw new UserError(PLAN_STARTED_ELSEWHERE_MESSAGE);
+
+  const { data: tenant, error: tenantError } = await supabase
     .from("tenants")
     .select("company_name")
     .eq("id", user.tenant_id)
     .single();
+  if (tenantError) throw tenantError;
 
   const { data: plan, error } = await supabase
     .from("strategic_plans")
     .insert({
       tenant_id: user.tenant_id,
-      company_name: tenant?.company_name ?? "",
+      company_name: tenant.company_name,
       status: "draft",
       ...payload,
     })
     .select("id")
     .single();
+  // Unique violation (migration 0048): another tab started it just now
+  if (error?.code === "23505") throw new UserError(PLAN_STARTED_ELSEWHERE_MESSAGE);
   if (error) throw error;
 
   revalidatePath("/dashboard/questionnaire");
-  return { planId: plan.id as string };
+  return { planId: plan.id as string, lastSavedAt: payload.last_saved_at };
 }

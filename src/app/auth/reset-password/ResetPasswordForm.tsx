@@ -1,12 +1,33 @@
 "use client";
 
-import { useEffect, useState, useTransition } from "react";
+import { useEffect, useRef, useState, useTransition } from "react";
 import { useRouter } from "next/navigation";
 import { createClient } from "@/lib/supabase/client";
+import { parseAuthHash } from "@/lib/auth-hash";
 import { revokeOtherSessions } from "./actions";
+import { actionErrorMessage } from "@/lib/user-error";
 
 const inputClass =
   "mt-1 w-full rounded-md border border-gray-300 px-3 py-2 text-sm focus:border-gold focus:outline-none focus:ring-1 focus:ring-gold";
+
+// True when there is a session to set a password for. What the link itself says
+// wins over a session already in this browser: falling back to that one for a
+// failed invite would change the password of whoever is signed in here.
+async function openLinkSession(): Promise<boolean> {
+  const { tokens, failed } = parseAuthHash(window.location.hash);
+  if (tokens || failed) {
+    window.history.replaceState(null, "", window.location.pathname + window.location.search);
+  }
+  if (failed) return false;
+
+  const supabase = createClient();
+  if (tokens) {
+    const { error } = await supabase.auth.setSession(tokens);
+    return !error;
+  }
+  const { data } = await supabase.auth.getUser();
+  return !!data.user;
+}
 
 export default function ResetPasswordForm() {
   const router = useRouter();
@@ -15,10 +36,13 @@ export default function ResetPasswordForm() {
   const [checkingSession, setCheckingSession] = useState(true);
   const [hasSession, setHasSession] = useState(false);
 
+  // Kept across effect re-runs: the tokens can be read from the address once.
+  const linkSession = useRef<Promise<boolean> | null>(null);
+
   useEffect(() => {
-    const supabase = createClient();
-    supabase.auth.getUser().then(({ data }) => {
-      setHasSession(!!data.user);
+    linkSession.current ??= openLinkSession().catch(() => false);
+    linkSession.current.then((opened) => {
+      setHasSession(opened);
       setCheckingSession(false);
     });
   }, []);
@@ -49,19 +73,20 @@ export default function ResetPasswordForm() {
 
         router.push("/");
       } catch (err) {
-        setError(err instanceof Error ? err.message : "Something went wrong. Please try again.");
+        setError(actionErrorMessage(err));
       }
     });
   };
 
   if (checkingSession) {
-    return <p className="text-sm text-gray-500">Checking the reset link…</p>;
+    return <p className="text-sm text-gray-500">Checking the link…</p>;
   }
 
   if (!hasSession) {
     return (
       <p className="text-sm text-red-600">
-        This reset link is invalid or has expired. Please request a new one.
+        This link is invalid or has expired. If you were invited, ask your administrator to send the invite again.
+        Otherwise, use &ldquo;Forgot password&rdquo; on the login page to get a new link.
       </p>
     );
   }

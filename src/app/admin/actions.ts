@@ -6,17 +6,18 @@ import { headers } from "next/headers";
 import { revalidatePath } from "next/cache";
 import * as Sentry from "@sentry/nextjs";
 import { SupabaseClient } from "@supabase/supabase-js";
-import { getCurrentUser } from "@/lib/auth";
+import { getCurrentUser, hasAal2Session } from "@/lib/auth";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { inviteUserAccount } from "@/lib/user-invite";
 import { createNotification } from "@/lib/notifications";
 import { writeAuditLog } from "@/lib/audit-log";
 import { LICENSE_TIER_DEFAULT_SEATS, canReduceSeatsTo, type LicenseTier } from "@/lib/licensing";
+import { UserError } from "@/lib/user-error";
 
 async function requireSuperAdmin() {
   const user = await getCurrentUser();
-  if (!user || user.role !== "super_admin") {
-    throw new Error("Not authorized");
+  if (!user || user.role !== "super_admin" || !(await hasAal2Session())) {
+    throw new UserError("Not authorized");
   }
   return user;
 }
@@ -31,9 +32,9 @@ export async function createTenant(formData: FormData) {
   const licenseStart = String(formData.get("license_start") ?? "");
   const licenseEnd = String(formData.get("license_end") ?? "");
 
-  if (!companyName) throw new Error("Company name is required");
+  if (!companyName) throw new UserError("Company name is required");
   if (licenseStart && licenseEnd && licenseEnd < licenseStart) {
-    throw new Error("License end date can't be before the start date");
+    throw new UserError("License end date can't be before the start date");
   }
 
   // Falls back to 'basic''s seat defaults for any tier value that isn't a
@@ -109,13 +110,13 @@ export async function updateTenantSeats(tenantId: string, maxUsers: number, isUn
 
   if (!isUnlimitedUsers) {
     if (!Number.isFinite(maxUsers) || maxUsers < 1) {
-      throw new Error("Seat limit must be a positive number.");
+      throw new UserError("Seat limit must be a positive number.");
     }
     // The downgrade guard — never silently reduce capacity below what's
     // already provisioned (spec: reject with an explanation, don't
     // deactivate anyone).
     const check = await canReduceSeatsTo(tenantId, maxUsers);
-    if (!check.allowed) throw new Error(check.reason);
+    if (!check.allowed) throw new UserError(check.reason);
   }
 
   const { data: previous } = await admin
@@ -153,15 +154,15 @@ const STATUS_MESSAGES: Record<"suspended" | "deactivated", string> = {
 // act on any user in any tenant, including a company_admin row.
 export async function setUserStatus(userId: string, status: "active" | "suspended" | "deactivated") {
   const currentUser = await requireSuperAdmin();
-  if (userId === currentUser.id) throw new Error("You can't change your own account status.");
+  if (userId === currentUser.id) throw new UserError("You can't change your own account status.");
   const admin = createAdminClient();
 
   const { data: target } = await admin.from("users").select("email, phone, tenant_id, status").eq("id", userId).single();
-  if (!target) throw new Error("User not found");
+  if (!target) throw new UserError("User not found");
   // A super_admin's own tenant_id is always null (DB-enforced) — this tool
   // is scoped to managing tenant-scoped users from a tenant's own detail
   // page, not one platform administrator acting on another's status.
-  if (!target.tenant_id) throw new Error("Not authorized");
+  if (!target.tenant_id) throw new UserError("Not authorized");
 
   const { error } = await admin.from("users").update({ status }).eq("id", userId);
   if (error) throw error;
@@ -200,7 +201,7 @@ export async function createCompanyAdmin(formData: FormData) {
   assertMaxLength(fullName, TEXT_LIMITS.personName, "Name");
 
   if (!tenantId || !email) {
-    throw new Error("Tenant and email are required");
+    throw new UserError("Tenant and email are required");
   }
 
   const origin = (await headers()).get("origin");
@@ -216,14 +217,22 @@ export async function createCompanyAdmin(formData: FormData) {
   await writeAuditLog(admin, {
     tenant_id: tenantId,
     user_id: currentUser.id,
-    action: "create_company_admin",
+    action: invited.existingRole ? "resend_invite" : "create_company_admin",
     resource_type: "user",
     resource_id: invited.id,
     old_value: null,
-    new_value: { email, full_name: fullName || null, role: "company_admin" },
+    new_value: invited.existingRole
+      ? { email, role: invited.existingRole }
+      : { email, full_name: fullName || null, role: "company_admin" },
   });
 
   revalidatePath(`/admin/tenants/${tenantId}`);
+
+  if (invited.existingRole && invited.existingRole !== "company_admin") {
+    throw new UserError(
+      `This person was already invited to this company as ${invited.existingRole}. That invite was sent again, but they were not made a company admin.`,
+    );
+  }
 }
 
 const STORAGE_LIST_PAGE_SIZE = 1000;
@@ -292,19 +301,19 @@ export async function deleteTenant(formData: FormData) {
   const reason = String(formData.get("reason") ?? "").trim();
   assertMaxLength(reason, TEXT_LIMITS.longText, "Reason");
   if (!tenantId) throw new Error("Missing tenant");
-  if (!reason) throw new Error("A reason is required to delete a tenant.");
+  if (!reason) throw new UserError("A reason is required to delete a tenant.");
 
   const { data: tenant } = await admin
     .from("tenants")
     .select("id, company_name, license_status")
     .eq("id", tenantId)
     .maybeSingle();
-  if (!tenant) throw new Error("Tenant not found");
+  if (!tenant) throw new UserError("Tenant not found");
   if (tenant.license_status !== "suspended") {
-    throw new Error("Suspend this tenant's license before deleting it.");
+    throw new UserError("Suspend this tenant's license before deleting it.");
   }
   if (confirmName !== tenant.company_name) {
-    throw new Error("Typed company name doesn't match — deletion cancelled.");
+    throw new UserError("Typed company name doesn't match — deletion cancelled.");
   }
 
   // Capture everything the Postgres cascade below won't touch, before it's

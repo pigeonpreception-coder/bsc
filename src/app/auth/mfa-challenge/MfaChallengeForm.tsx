@@ -3,6 +3,7 @@
 import { useState, useTransition } from "react";
 import { useRouter } from "next/navigation";
 import { verifyLoginMfaChallenge } from "./actions";
+import { actionErrorMessage } from "@/lib/user-error";
 
 export default function MfaChallengeForm({ factorId, next }: { factorId: string; next: string }) {
   const router = useRouter();
@@ -18,7 +19,7 @@ export default function MfaChallengeForm({ factorId, next }: { factorId: string;
         await verifyLoginMfaChallenge(factorId, code);
         router.push(next);
       } catch (err) {
-        setError(err instanceof Error ? err.message : "Something went wrong. Please try again.");
+        setError(actionErrorMessage(err));
       }
     });
   };

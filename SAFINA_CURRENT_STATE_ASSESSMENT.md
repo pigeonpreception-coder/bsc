@@ -736,7 +736,7 @@ Requested via a dedicated 33-section "MASTER DEVELOPMENT PROMPT" specifically ab
 
 A follow-up "HIGH-END MASTER DEVELOPMENT PROMPT" (48 sections) arrived one turn after §33 shipped, explicitly framed as "a major correction" and requiring a gap assessment before any code changed. It was — genuinely. Two real defects in §33, not stylistic preferences:
 
-1. **Wrong unit of approval.** §33 approved individual `scorecard_rows` (one KPI at a time). This spec describes whole-**BSC** review throughout — one owner reviews their entire scorecard, clicks one "Agree & Submit," their manager reviews and decides on the whole thing, the division head does the same — never "per KPI." The evidence that this was always the intended design, not a new ask: `scorecards.owner_user_id` has existed since `0001_init.sql` and has been populated at scorecard creation (one scorecard per position, per `onboarding/actions.ts`) since the very first onboarding pass — it was simply never wired to a workflow until now.
+1. **Wrong unit of approval.** §33 approved individual `scorecard_rows` (one KPI at a time). This spec describes whole-**BSC** review throughout — one owner reviews their entire scorecard, clicks one "Agree & Submit," their manager reviews and decides on the whole thing, the division head does the same — never "per KPI." The evidence that this was always the intended design, not a new ask: `scorecards.owner_user_id` has existed since `0001_init.sql` and has been populated at scorecard creation (one scorecard per position, per `onboarding/actions.ts`) since the very first onboarding pass — it was simply never wired to a workflow until now. **Correction (§56):** the column existed, but it was never filled in: people are linked to positions only after generation, so every scorecard was created without an owner and this workflow could not be started.
 2. **Wrong unlock authority.** §33 gave a locked row's own resolved final approver (the division head) the power to reopen it. This spec is explicit and repeated (§14, §17, §33, §48-11/12): unlock is a `company_admin` power, specifically because it must be separable from approval authority — "ADMINISTRATOR CONTROLS ACCESS TO THE WORKFLOW; MANAGEMENT CONTROLS PERFORMANCE APPROVAL." §33 had these backwards.
 
 **Gap assessment delivered before writing code** (the spec's own precondition): hierarchy-resolved two-level approval and admin-exclusion-from-approving existed but at the wrong unit; self-approval/editor-as-approver blocking, automatic locking, and audit logging existed and carried forward; an explicit "Agree & Submit" confirmation, BSC-wide versioning (`1.0` → revision cycle → `1.1`), a full-BSC final snapshot, and the corrected admin-unlock model did not exist. Quarterly review windows (30-day auto-open/close), financial-year configuration and BSC expiry, a division-head version-diff view, and optimistic-concurrency conflict detection were assessed as genuinely missing and explicitly deferred — stated below, not silently dropped.
@@ -1060,3 +1060,41 @@ Also: `next`/`eslint-config-next` 16.5.3, `react`/`react-dom` 19.3.1, and `@spar
 **Held back (major versions, not tried):** TypeScript 7, ESLint 10, `@types/node` 26 (CI runs Node 22), Vitest 5, Sentry 11, Anthropic SDK 1.x, Puppeteer 26.
 
 **Verified:** `tsc`, `lint`, 325 tests, `next build`, and a real plan PDF rendered in local Chrome 158 — layout, table of contents and page numbers correct, and injected markup in a section number and title rendered as text. That closes the open check from §51 for local rendering. **Not verified:** the serverless Chromium binary only runs on Vercel, so a PDF export from a deployment is still needed.
+
+## 56. Twenty-Sixth Gap-Scan Pass — Nobody Owned a Scorecard, So Nobody Could Submit One
+
+43 confirmed findings (several found independently by more than one reviewer), all by reading the code. All are fixed in one pull request, together with 16 defects that a review of the fixes themselves turned up.
+
+**What mattered most**
+
+- **No scorecard ever had an owner.** Staff could not enter results, and submit, approve and lock could not start. Owners are now set when a person is linked to a position and at the end of a setup run; migration `0047` fills them in for existing companies. Once a scorecard has an owner, the company admin can no longer type its results.
+- **Setup could not finish for an ordinary-sized company**, and each retry started from zero. It now runs several positions at once, stops before the platform's 300-second limit and continues where it stopped, also after a reload. Saving the chart keeps people linked. Resetting, or replacing existing scorecards, asks first and is logged, and an old tab can't wipe a live company.
+- **Security:** a URL ending in `.png` skipped the middleware and with it the MFA challenge; inviting an address again, or signing up with one, could delete someone's account; two insert policies let a direct API call reach a user of another company; members could rewrite the history of KPI results.
+- **Scoring:** "5m" against "950k", "800 000", "(1,200)" and a scale named only in the unit are read correctly; a small negative result can no longer wipe a company's scores; reads past 1,000 rows are complete; a failed read stops the recalculation instead of saving 0%.
+- **AI jobs:** daily tasks were written from an empty scorecard (two renamed columns), and one failed call dropped everyone after it in that company.
+- **Plan:** sections came out shuffled; the export function on Vercel lacked its browser; a forgotten questionnaire tab kept overwriting the plan.
+- **Messages:** in production every explanation from a server action was replaced by "Minified React error". `UserError` (`src/lib/user-error.ts`) now carries them to the screen.
+- **Accounts:** forgotten passwords can be reset with MFA enabled; suspended people see why instead of an endless redirect; company deletion works again.
+
+**Decided by the product owner during this pass**
+
+1. **People without results are left out** of their manager's composite and show a dash, not 0%. If nobody in a team has reported, the manager's own result counts alone. (A manager without own results takes the team's average, by the same rule.)
+2. **An objective's weight counts once**, however many KPIs it has, and editing it changes all of its KPI rows. Where the AI divided a weight over the rows, the parts are added up (`src/lib/objective-weights.ts`).
+3. **When a position changes hands, unsubmitted scorecards move to the new person**; submitted and approved ones stay. Each move is logged. If the new person can't own scorecards (a viewer, or an inactive account), they are left without an owner and the company admin enters the results.
+4. **A board member linked to the Board position gives both approvals to those who report directly to the Board.** Viewer role is enough. Until one is linked, those people can't submit, and are told why.
+
+Approval now follows the position a scorecard was made for, not the one its owner holds now, so a submitted scorecard isn't stranded when its owner moves. If the owner moved into the approver's own seat, it goes to the managers above them. A scorecard with no reachable approver is escalated to the admins once overdue; before, it was skipped.
+
+**Migrations `0044`–`0048`** apply automatically on merge (§54), for the first time since that was set up. `0045` and `0046` remove duplicate scores and advisories, keeping the newest; `0047` removes superseded corporate scorecards that hold no results; `0048` skips its index, with a warning, if a company already has two draft plans.
+
+**Verified:** `tsc`, `lint`, 705 tests, `next build`, and all 48 migrations on a throwaway Postgres with duplicates and conflicting data, including the new access policies and a second run.
+
+**Not verified:** anything against the live site. After the merge: the migration job is green (until it is, score recalculation and setup fail with an error, without losing data), one plan PDF and Word download, one real invite, one setup run, and one scorecard from submit to approval. Scores will shift on the first recalculation.
+
+**Known and left**
+
+- Snapshots taken before this change keep their 0% for unmeasured days, so trends can show a jump.
+- Someone reactivated, or given a role that can own scorecards, becomes owner only when their position is saved again on the Team page.
+- MFA for company admins is enforced by the middleware only, not repeated inside each server action.
+- The login page shows any text passed in `?error=`.
+- Companies left without users by earlier failed sign-ups are not cleaned up.

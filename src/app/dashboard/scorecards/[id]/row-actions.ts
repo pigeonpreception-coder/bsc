@@ -2,16 +2,19 @@
 
 import { assertMaxLength, TEXT_LIMITS } from "@/lib/input-limits";
 
+import * as Sentry from "@sentry/nextjs";
 import { revalidatePath } from "next/cache";
 import { SupabaseClient } from "@supabase/supabase-js";
 import { getCurrentUser } from "@/lib/auth";
 import { createAdminClient } from "@/lib/supabase/admin";
-import { computeAutoStatus } from "@/lib/scorecard";
+import { computeAutoStatus, OBJECTIVE_SHARED_COLUMNS, type FixedColumnKey } from "@/lib/scorecard";
+import { withObjectiveWeights } from "@/lib/objective-weights";
 import { calculatePerformanceScores } from "@/lib/performance";
 import { writeAuditLog } from "@/lib/audit-log";
 import { parseOwnWeightPercent } from "@/lib/cascade-weights";
 import { resolveApprovalChain } from "@/lib/approval-hierarchy";
 import { isPathOwnedByTenant } from "@/lib/document-extract";
+import { UserError } from "@/lib/user-error";
 
 export type EvidenceEntry = { url: string; fileName: string; fileSize: number };
 const MAX_EVIDENCE_ENTRIES = 10;
@@ -40,13 +43,21 @@ export type EditableField = (typeof ADMIN_EDITABLE_FIELDS)[number];
 
 const NUMERIC_FIELDS: EditableField[] = ["perspective_weight", "objective_weight"];
 const BOOLEAN_FIELDS: EditableField[] = ["lower_is_better"];
-const STATUS_AFFECTING_FIELDS: EditableField[] = ["actual", "target", "lower_is_better"];
+const STATUS_AFFECTING_FIELDS: EditableField[] = ["actual", "target", "unit", "lower_is_better"];
+
+const SCORE_AFFECTING_FIELDS: EditableField[] = [
+  ...STATUS_AFFECTING_FIELDS,
+  "perspective",
+  "strategic_objective",
+  "perspective_weight",
+  "objective_weight",
+];
 
 const LOCKED_MESSAGE = "This BSC is locked. A company_admin must unlock it before it can be edited.";
 
 async function loadContext(rowId: string) {
   const user = await getCurrentUser();
-  if (!user) throw new Error("Not authorized");
+  if (!user) throw new UserError("Not authorized");
 
   // Writing to scorecard_rows requires the service-role key (see
   // 0033_lock_down_scorecard_writes.sql) — the real authorization here
@@ -55,19 +66,67 @@ async function loadContext(rowId: string) {
   // safe, same as every other admin-client caller in this codebase.
   const supabase = createAdminClient();
   const { data: row } = await supabase.from("scorecard_rows").select("*").eq("id", rowId).single();
-  if (!row || row.tenant_id !== user.tenant_id) throw new Error("Not authorized");
+  if (!row || row.tenant_id !== user.tenant_id) throw new UserError("Not authorized");
 
   const { data: scorecard } = await supabase
     .from("scorecards")
     .select("id, workflow_status, owner_user_id")
     .eq("id", row.scorecard_id)
     .single();
-  if (!scorecard) throw new Error("Not authorized");
+  if (!scorecard) throw new UserError("Not authorized");
 
   return { user, row, scorecard, supabase };
 }
 
-type ScorecardWorkflowRow = { workflow_status: string; owner_user_id: string | null };
+type SharedRow = {
+  id: string;
+  perspective: string;
+  strategic_objective: string;
+  perspective_weight: number | null;
+  objective_weight: number | null;
+  sort_order: number;
+};
+
+/**
+ * The scorecard's rows, after writing to each the weight its objective counts
+ * with. The page shows and the scores use that weight, so nothing visible
+ * changes. It has to be done before an objective's columns change or a row
+ * goes: a weight divided over KPI rows is recognised by its total.
+ */
+async function settleObjectiveWeights(supabase: SupabaseClient, scorecardId: string, tenantId: string): Promise<SharedRow[]> {
+  const { data, error } = await supabase
+    .from("scorecard_rows")
+    .select("id, perspective, strategic_objective, perspective_weight, objective_weight, sort_order")
+    .eq("scorecard_id", scorecardId)
+    .eq("tenant_id", tenantId)
+    .order("sort_order", { ascending: true });
+  if (error) throw error;
+
+  const stored = data as SharedRow[];
+  const settled = withObjectiveWeights(stored);
+  const outdated = settled.filter((r, i) => r.objective_weight !== stored[i].objective_weight);
+  for (const weight of new Set(outdated.map((r) => r.objective_weight))) {
+    const { error: updateError } = await supabase
+      .from("scorecard_rows")
+      .update({ objective_weight: weight })
+      .in("id", outdated.filter((r) => r.objective_weight === weight).map((r) => r.id))
+      .eq("tenant_id", tenantId);
+    if (updateError) throw updateError;
+  }
+  return settled;
+}
+
+// The edit is saved by now, so a failure here must not tell the user it was
+// not. The scores catch up at the next edit or the nightly run.
+async function refreshScores(supabase: SupabaseClient, tenantId: string, rowId: string) {
+  try {
+    await calculatePerformanceScores(supabase, tenantId);
+  } catch (err) {
+    Sentry.captureException(err, { extra: { context: "score recalculation after edit", tenantId, rowId } });
+  }
+}
+
+type ScorecardWorkflowRow = { id: string; workflow_status: string; owner_user_id: string | null };
 type CurrentUserLite = { id: string; tenant_id: string | null; role: string };
 
 // Shared by updateScorecardRow's "actual" field and attachKpiEvidence — both
@@ -85,7 +144,10 @@ async function canEditRowActual(supabase: SupabaseClient, scorecard: ScorecardWo
   }
   if (scorecard.workflow_status === "pending_manager_review") {
     if (!scorecard.owner_user_id) return false;
-    const chain = await resolveApprovalChain(supabase, user.tenant_id!, scorecard.owner_user_id);
+    const chain = await resolveApprovalChain(supabase, user.tenant_id!, {
+      id: scorecard.id,
+      ownerId: scorecard.owner_user_id,
+    });
     return chain.firstApproverId === user.id;
   }
   return false; // pending_final_review
@@ -100,7 +162,7 @@ export async function updateScorecardRow(rowId: string, field: EditableField, va
 
   let canEdit: boolean;
   if (field === "actual") {
-    if (scorecard.workflow_status === "locked") throw new Error(LOCKED_MESSAGE);
+    if (scorecard.workflow_status === "locked") throw new UserError(LOCKED_MESSAGE);
     canEdit = await canEditRowActual(supabase, scorecard, user);
   } else {
     // Every other field is scorecard *design* (KPI definition, target,
@@ -108,7 +170,7 @@ export async function updateScorecardRow(rowId: string, field: EditableField, va
     // performance-score governance.
     canEdit = isAdmin;
   }
-  if (!canEdit) throw new Error("Not authorized to edit this field");
+  if (!canEdit) throw new UserError("Not authorized to edit this field");
 
   // perspective_weight/objective_weight feed directly into weightedAverage()
   // (src/lib/performance.ts) with no clamping downstream — an unvalidated
@@ -130,8 +192,9 @@ export async function updateScorecardRow(rowId: string, field: EditableField, va
   if (STATUS_AFFECTING_FIELDS.includes(field)) {
     const nextActual = field === "actual" ? value : row.actual;
     const nextTarget = field === "target" ? value : row.target;
+    const nextUnit = field === "unit" ? value : row.unit;
     const nextLowerIsBetter = field === "lower_is_better" ? value === "true" : (row.lower_is_better ?? false);
-    update.status = computeAutoStatus(nextActual, nextTarget, nextLowerIsBetter);
+    update.status = computeAutoStatus(nextActual, nextTarget, nextLowerIsBetter, nextUnit);
   }
 
   // responsible_person is a user id with no enum/FK check at the DB level
@@ -146,10 +209,32 @@ export async function updateScorecardRow(rowId: string, field: EditableField, va
       .eq("id", update.responsible_person)
       .eq("tenant_id", user.tenant_id)
       .maybeSingle();
-    if (!candidate) throw new Error("That person isn't part of this organization.");
+    if (!candidate) throw new UserError("That person isn't part of this organization.");
   }
 
-  const { error } = await supabase.from("scorecard_rows").update(update).eq("id", rowId);
+  // An objective's own columns are repeated on each of its KPI rows and shown
+  // once, so they change on all of them, or the objective would fall apart.
+  // The perspective's weight belongs to every row of the perspective.
+  let rowIds = [rowId];
+  let previous = row[field];
+  if (OBJECTIVE_SHARED_COLUMNS.has(field as FixedColumnKey)) {
+    const rows = await settleObjectiveWeights(supabase, row.scorecard_id, row.tenant_id);
+    const inPerspective = rows.filter((r) => r.perspective === row.perspective);
+    const changed =
+      field === "perspective_weight"
+        ? inPerspective
+        : inPerspective.filter((r) => r.strategic_objective === row.strategic_objective);
+    if (changed.length > 0) rowIds = changed.map((r) => r.id);
+    if (field === "objective_weight") previous = rows.find((r) => r.id === rowId)?.objective_weight ?? null;
+
+    // An objective that moves to another perspective takes on that one's weight
+    if (field === "perspective" && value !== row.perspective) {
+      const weight = rows.find((r) => r.perspective === value && r.perspective_weight !== null)?.perspective_weight;
+      if (weight !== undefined) update.perspective_weight = weight;
+    }
+  }
+
+  const { error } = await supabase.from("scorecard_rows").update(update).in("id", rowIds).eq("tenant_id", row.tenant_id);
   if (error) throw error;
 
   await writeAuditLog(supabase, {
@@ -158,8 +243,8 @@ export async function updateScorecardRow(rowId: string, field: EditableField, va
     action: "update_row",
     resource_type: "scorecard_row",
     resource_id: rowId,
-    old_value: { [field]: row[field] },
-    new_value: update,
+    old_value: { [field]: previous },
+    new_value: rowIds.length > 1 ? { ...update, updated_rows: rowIds } : update,
   });
 
   if (field === "actual") {
@@ -169,9 +254,8 @@ export async function updateScorecardRow(rowId: string, field: EditableField, va
       actual_value: value,
       updated_by: user.id,
     });
-
-    await calculatePerformanceScores(supabase, user.tenant_id!);
   }
+  if (SCORE_AFFECTING_FIELDS.includes(field)) await refreshScores(supabase, row.tenant_id, rowId);
 
   revalidatePath(`/dashboard/scorecards/${row.scorecard_id}`);
 }
@@ -184,11 +268,11 @@ export async function updateScorecardRow(rowId: string, field: EditableField, va
 // own tenant.
 export async function attachKpiEvidence(rowId: string, evidence: EvidenceEntry[]) {
   const { user, row, scorecard, supabase } = await loadContext(rowId);
-  if (scorecard.workflow_status === "locked") throw new Error(LOCKED_MESSAGE);
-  if (!(await canEditRowActual(supabase, scorecard, user))) throw new Error("Not authorized to edit this field");
+  if (scorecard.workflow_status === "locked") throw new UserError(LOCKED_MESSAGE);
+  if (!(await canEditRowActual(supabase, scorecard, user))) throw new UserError("Not authorized to edit this field");
 
   if (evidence.length > MAX_EVIDENCE_ENTRIES) {
-    throw new Error(`No more than ${MAX_EVIDENCE_ENTRIES} evidence files per KPI.`);
+    throw new UserError(`No more than ${MAX_EVIDENCE_ENTRIES} evidence files per KPI.`);
   }
   for (const item of evidence) {
     // The whole entry is client-supplied, not just the path: the file must be
@@ -205,7 +289,7 @@ export async function attachKpiEvidence(rowId: string, evidence: EvidenceEntry[]
       item.fileSize >= 0;
     if (!wellFormed) throw new Error("Invalid evidence entry.");
     if (!isPathOwnedByTenant(item.url, user.tenant_id!) || !item.url.startsWith(`${user.tenant_id}/kpi-evidence/`)) {
-      throw new Error("Not authorized");
+      throw new UserError("Not authorized");
     }
   }
 
@@ -227,7 +311,7 @@ export async function attachKpiEvidence(rowId: string, evidence: EvidenceEntry[]
 
 export async function addScorecardRow(scorecardId: string) {
   const user = await getCurrentUser();
-  if (!user || user.role !== "company_admin" || !user.tenant_id) throw new Error("Not authorized");
+  if (!user || user.role !== "company_admin" || !user.tenant_id) throw new UserError("Not authorized");
 
   // See loadContext's comment — writing scorecard_rows now requires the
   // service-role key; the explicit tenant check just below is what makes
@@ -244,8 +328,8 @@ export async function addScorecardRow(scorecardId: string) {
     .eq("id", scorecardId)
     .eq("tenant_id", user.tenant_id)
     .maybeSingle();
-  if (!scorecard) throw new Error("Not authorized");
-  if (scorecard.workflow_status === "locked") throw new Error(LOCKED_MESSAGE);
+  if (!scorecard) throw new UserError("Not authorized");
+  if (scorecard.workflow_status === "locked") throw new UserError(LOCKED_MESSAGE);
 
   const { data: existing } = await supabase
     .from("scorecard_rows")
@@ -259,7 +343,7 @@ export async function addScorecardRow(scorecardId: string) {
   const isPlaceholderObjective = (text: string | null) => /^New objective( \d+)?$/.test(text ?? "");
   const unfinished = rows.find((r) => isPlaceholderObjective(r.strategic_objective) || r.kpi === "New KPI");
   if (unfinished) {
-    throw new Error("Fill out the Strategic Objective and KPI on the row you already added before adding another.");
+    throw new UserError("Fill out the Strategic Objective and KPI on the row you already added before adding another.");
   }
 
   const nextSortOrder = (rows[0]?.sort_order ?? -1) + 1;
@@ -299,9 +383,10 @@ export async function addScorecardRow(scorecardId: string) {
 
 export async function deleteScorecardRow(rowId: string) {
   const { user, row, scorecard, supabase } = await loadContext(rowId);
-  if (user.role !== "company_admin") throw new Error("Not authorized");
-  if (scorecard.workflow_status === "locked") throw new Error(LOCKED_MESSAGE);
+  if (user.role !== "company_admin") throw new UserError("Not authorized");
+  if (scorecard.workflow_status === "locked") throw new UserError(LOCKED_MESSAGE);
 
+  await settleObjectiveWeights(supabase, row.scorecard_id, row.tenant_id);
   const { error } = await supabase.from("scorecard_rows").delete().eq("id", rowId);
   if (error) throw error;
 
@@ -313,6 +398,7 @@ export async function deleteScorecardRow(rowId: string) {
     resource_id: rowId,
     old_value: row,
   });
+  await refreshScores(supabase, row.tenant_id, rowId);
 
   revalidatePath(`/dashboard/scorecards/${row.scorecard_id}`);
 }

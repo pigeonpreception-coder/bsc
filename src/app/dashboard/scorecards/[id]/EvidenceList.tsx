@@ -3,6 +3,7 @@
 import { useRef, useState, useTransition } from "react";
 import { createClient } from "@/lib/supabase/client";
 import { attachKpiEvidence, type EvidenceEntry } from "./row-actions";
+import { actionErrorMessage } from "@/lib/user-error";
 
 const ACCEPTED_EXTENSIONS = [".pdf", ".doc", ".docx", ".ppt", ".pptx", ".png", ".jpg", ".jpeg", ".webp"];
 const MAX_SIZE_BYTES = 20 * 1024 * 1024;
@@ -30,7 +31,7 @@ export default function EvidenceList({
       try {
         await attachKpiEvidence(rowId, next);
       } catch (err) {
-        setError(err instanceof Error ? err.message : "Something went wrong. Please try again.");
+        setError(actionErrorMessage(err));
       }
     });
   };

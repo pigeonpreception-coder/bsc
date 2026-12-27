@@ -2,6 +2,8 @@ import { describe, it, expect, beforeEach, vi } from "vitest";
 
 const {
   getCurrentUserMock,
+  hasAal2SessionMock,
+  inviteUserAccountMock,
   writeAuditLogMock,
   createNotificationMock,
   singleMock,
@@ -15,6 +17,8 @@ const {
   authDeleteUserMock,
 } = vi.hoisted(() => ({
   getCurrentUserMock: vi.fn(),
+  hasAal2SessionMock: vi.fn().mockResolvedValue(true),
+  inviteUserAccountMock: vi.fn(),
   writeAuditLogMock: vi.fn(),
   createNotificationMock: vi.fn(),
   singleMock: vi.fn(),
@@ -28,10 +32,10 @@ const {
   authDeleteUserMock: vi.fn(),
 }));
 
-vi.mock("@/lib/auth", () => ({ getCurrentUser: getCurrentUserMock }));
+vi.mock("@/lib/auth", () => ({ getCurrentUser: getCurrentUserMock, hasAal2Session: hasAal2SessionMock }));
 vi.mock("@/lib/audit-log", () => ({ writeAuditLog: writeAuditLogMock }));
 vi.mock("@/lib/notifications", () => ({ createNotification: createNotificationMock }));
-vi.mock("@/lib/user-invite", () => ({ inviteUserAccount: vi.fn() }));
+vi.mock("@/lib/user-invite", () => ({ inviteUserAccount: inviteUserAccountMock }));
 vi.mock("@sentry/nextjs", () => ({ captureException: vi.fn() }));
 vi.mock("next/headers", () => ({ headers: async () => ({ get: () => null }) }));
 vi.mock("next/cache", () => ({ revalidatePath: vi.fn() }));
@@ -69,7 +73,7 @@ vi.mock("@/lib/supabase/admin", () => ({
   }),
 }));
 
-const { setUserStatus, deleteTenant } = await import("./actions");
+const { createCompanyAdmin, setUserStatus, deleteTenant } = await import("./actions");
 
 const superAdmin = { id: "super-1", email: "sa@b.com", full_name: "SA", role: "super_admin" as const, tenant_id: null };
 
@@ -84,6 +88,12 @@ describe("setUserStatus", () => {
 
   it("rejects a non-super_admin caller", async () => {
     getCurrentUserMock.mockResolvedValue({ ...superAdmin, role: "company_admin", tenant_id: "tenant-1" });
+    await expect(setUserStatus("user-2", "suspended")).rejects.toThrow("Not authorized");
+    expect(updateMock).not.toHaveBeenCalled();
+  });
+
+  it("rejects a super_admin who has not passed the two-factor challenge", async () => {
+    hasAal2SessionMock.mockResolvedValueOnce(false);
     await expect(setUserStatus("user-2", "suspended")).rejects.toThrow("Not authorized");
     expect(updateMock).not.toHaveBeenCalled();
   });
@@ -119,13 +129,53 @@ describe("setUserStatus", () => {
   });
 });
 
-describe("deleteTenant", () => {
-  function formDataFor(fields: Record<string, string>): FormData {
-    const fd = new FormData();
-    for (const [key, value] of Object.entries(fields)) fd.set(key, value);
-    return fd;
-  }
+function formDataFor(fields: Record<string, string>): FormData {
+  const fd = new FormData();
+  for (const [key, value] of Object.entries(fields)) fd.set(key, value);
+  return fd;
+}
 
+describe("createCompanyAdmin", () => {
+  const fields = { tenant_id: "tenant-1", email: "ca@b.com", full_name: "C A" };
+
+  beforeEach(() => {
+    getCurrentUserMock.mockReset().mockResolvedValue(superAdmin);
+    writeAuditLogMock.mockReset();
+    inviteUserAccountMock.mockReset().mockResolvedValue({ id: "user-9" });
+  });
+
+  it("audit-logs a new company admin", async () => {
+    await createCompanyAdmin(formDataFor(fields));
+    expect(writeAuditLogMock).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        action: "create_company_admin",
+        resource_id: "user-9",
+        new_value: { email: "ca@b.com", full_name: "C A", role: "company_admin" },
+      }),
+    );
+  });
+
+  it("records a repeated invite as resent rather than as a new admin", async () => {
+    inviteUserAccountMock.mockResolvedValue({ id: "user-9", existingRole: "company_admin" });
+    await createCompanyAdmin(formDataFor(fields));
+    expect(writeAuditLogMock).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ action: "resend_invite", new_value: { email: "ca@b.com", role: "company_admin" } }),
+    );
+  });
+
+  it("says so when the person was already invited with another role", async () => {
+    inviteUserAccountMock.mockResolvedValue({ id: "user-9", existingRole: "staff" });
+    await expect(createCompanyAdmin(formDataFor(fields))).rejects.toThrow("already invited to this company as staff");
+    expect(writeAuditLogMock).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ action: "resend_invite", new_value: { email: "ca@b.com", role: "staff" } }),
+    );
+  });
+});
+
+describe("deleteTenant", () => {
   const suspendedTenant = { id: "tenant-1", company_name: "Acme Ltd", license_status: "suspended" };
 
   beforeEach(() => {

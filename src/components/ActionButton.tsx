@@ -1,6 +1,7 @@
 "use client";
 
 import { useState, useTransition } from "react";
+import { actionErrorMessage } from "@/lib/user-error";
 
 export default function ActionButton({
   action,
@@ -35,7 +36,7 @@ export default function ActionButton({
       try {
         await action();
       } catch (err) {
-        setError(err instanceof Error ? err.message : "Something went wrong. Please try again.");
+        setError(actionErrorMessage(err));
       }
     });
   };

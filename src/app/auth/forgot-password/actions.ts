@@ -4,16 +4,17 @@ import { headers } from "next/headers";
 import { createClient } from "@/lib/supabase/server";
 import { checkPasswordResetRateLimit, recordPasswordResetAttempt } from "@/lib/rate-limit";
 import { resolveAppUrl } from "@/lib/site-url";
+import { authErrorForUser, UserError } from "@/lib/user-error";
 
 export async function requestPasswordReset(formData: FormData) {
   const email = String(formData.get("email") ?? "").trim();
-  if (!email) throw new Error("Email is required");
+  if (!email) throw new UserError("Email is required");
 
   const requestHeaders = await headers();
   const ip = requestHeaders.get("x-forwarded-for")?.split(",")[0]?.trim() || null;
 
   const rateLimit = await checkPasswordResetRateLimit(email, ip);
-  if (!rateLimit.allowed) throw new Error(rateLimit.reason);
+  if (!rateLimit.allowed) throw new UserError(rateLimit.reason);
 
   // Not requestHeaders.get("origin") directly — this action is unauthenticated,
   // and a client-supplied Origin header can differ from the app's real
@@ -29,5 +30,5 @@ export async function requestPasswordReset(formData: FormData) {
 
   await recordPasswordResetAttempt(email, ip, !error);
 
-  if (error) throw error;
+  if (error) throw authErrorForUser(error);
 }

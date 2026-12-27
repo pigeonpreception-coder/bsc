@@ -2,6 +2,7 @@
 
 import { useState, useTransition } from "react";
 import { resetUserMfaFactors } from "@/app/admin/mfa-actions";
+import { actionErrorMessage } from "@/lib/user-error";
 
 export default function ResetMfaButton({ userId }: { userId: string }) {
   const [isPending, startTransition] = useTransition();
@@ -16,7 +17,7 @@ export default function ResetMfaButton({ userId }: { userId: string }) {
       try {
         await resetUserMfaFactors(userId);
       } catch (err) {
-        setError(err instanceof Error ? err.message : "Something went wrong. Please try again.");
+        setError(actionErrorMessage(err));
       }
     });
   };

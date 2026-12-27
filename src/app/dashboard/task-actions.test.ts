@@ -16,7 +16,17 @@ vi.mock("@/lib/supabase/server", () => ({
   createClient: async () => ({
     from: (table: string) => {
       if (table === "users") {
-        return { select: () => ({ eq: () => ({ eq: () => ({ in: () => ({ maybeSingle: assigneeMock }) }) }) }) };
+        const filters: Record<string, unknown> = {};
+        const query: Record<string, (...args: [string, unknown]) => unknown> = {
+          select: () => query,
+          eq: (column: string, value: unknown) => {
+            filters[column] = value;
+            return query;
+          },
+          in: () => query,
+          maybeSingle: () => assigneeMock(filters),
+        };
+        return query;
       }
       if (table === "daily_tasks") {
         return { insert: (values: Record<string, unknown>) => ({ select: () => ({ single: () => insertMock(values) }) }) };
@@ -85,9 +95,14 @@ describe("assignTask", () => {
   it("rejects an assignee outside the tenant or not manager/staff", async () => {
     assigneeMock.mockResolvedValue({ data: null });
     await expect(assignTask(formDataFor({ assignee_id: "staff-2", task_title: "Do it" }))).rejects.toThrow(
-      "isn't a manager or staff member",
+      "isn't an active manager or staff member",
     );
     expect(insertMock).not.toHaveBeenCalled();
+  });
+
+  it("only looks for active assignees in the caller's tenant", async () => {
+    await assignTask(formDataFor({ assignee_id: "staff-2", task_title: "Do it" }));
+    expect(assigneeMock).toHaveBeenCalledWith({ id: "staff-2", tenant_id: "tenant-1", status: "active" });
   });
 
   it("inserts the task, audit-logs it, and notifies the assignee", async () => {

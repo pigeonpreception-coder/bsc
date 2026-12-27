@@ -1,6 +1,7 @@
+import * as Sentry from "@sentry/nextjs";
 import { NextRequest, NextResponse } from "next/server";
 import { createAdminClient } from "@/lib/supabase/admin";
-import { generateWeeklyAdvisory } from "@/lib/tasks";
+import { errorMessage, generateWeeklyAdvisory, loadInactiveUserIds, runForEachPosition } from "@/lib/tasks";
 import { isValidCronRequest } from "@/lib/cron-auth";
 import { mapWithConcurrency } from "@/lib/concurrency";
 
@@ -13,6 +14,9 @@ import { mapWithConcurrency } from "@/lib/concurrency";
 // each iteration an AI call — the clearest case of the cron-scaling finding.
 const TENANT_CONCURRENCY = 5;
 
+// Positions run one after another, each with an AI call.
+export const maxDuration = 300;
+
 export async function POST(request: NextRequest) {
   if (!isValidCronRequest(request)) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
@@ -20,33 +24,47 @@ export async function POST(request: NextRequest) {
 
   const supabase = createAdminClient();
 
-  const { data: tenants } = await supabase
+  const { data: tenants, error: tenantsError } = await supabase
     .from("tenants")
     .select("id, company_name")
-    .eq("onboarding_completed", true);
+    .eq("onboarding_completed", true)
+    .eq("license_status", "active");
+  if (tenantsError) {
+    Sentry.captureException(tenantsError, { extra: { context: "weekly-advisory tenant list" } });
+    return NextResponse.json({ ok: false, error: "Could not load tenants" }, { status: 500 });
+  }
 
-  const results = await mapWithConcurrency(tenants ?? [], TENANT_CONCURRENCY, async (tenant) => {
+  const results = await mapWithConcurrency(tenants, TENANT_CONCURRENCY, async (tenant) => {
+    let count = 0;
     try {
-      // Get executives, dept managers, and section supervisors
-      const { data: positions } = await supabase
+      // Get executives, dept managers, and section supervisors. Only the person
+      // linked to the position can read its advisory.
+      const { data: positions, error: positionsError } = await supabase
         .from("org_positions")
-        .select("id")
+        .select("id, user_id")
         .eq("tenant_id", tenant.id)
-        .in("position_type", ["executive", "non_executive", "section_supervisor"]);
+        .in("position_type", ["executive", "non_executive", "section_supervisor"])
+        .not("user_id", "is", null);
+      if (positionsError) throw positionsError;
 
-      let count = 0;
-      for (const pos of positions ?? []) {
-        await generateWeeklyAdvisory(supabase, tenant.id, pos.id, tenant.company_name);
-        count++;
-      }
+      const inactiveUserIds = await loadInactiveUserIds(supabase, tenant.id);
+      const active = positions.filter((pos) => !inactiveUserIds.has(pos.user_id));
 
-      return { tenant_id: tenant.id, advisories_generated: count };
+      const failures = await runForEachPosition("weekly-advisory", tenant.id, active, async (pos) => {
+        const advisory = await generateWeeklyAdvisory(supabase, tenant.id, pos.id, tenant.company_name);
+        if (advisory) count++;
+      });
+
+      return { tenant_id: tenant.id, advisories_generated: count, ...failures };
     } catch (err) {
-      return { tenant_id: tenant.id, advisories_generated: 0, error: String(err) };
+      Sentry.captureException(err, { extra: { context: "weekly-advisory", tenantId: tenant.id } });
+      return { tenant_id: tenant.id, advisories_generated: count, error: errorMessage(err) };
     }
   });
 
-  return NextResponse.json({ ok: true, results });
+  // Not a 200 when anything failed, so the run shows as failed in Vercel.
+  const ok = results.every((r) => !("error" in r));
+  return NextResponse.json({ ok, results }, { status: ok ? 200 : 500 });
 }
 
 // Vercel Cron always invokes via GET.

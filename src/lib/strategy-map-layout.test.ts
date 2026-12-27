@@ -9,6 +9,20 @@ import {
   type MapConnection,
 } from "./strategy-map-layout";
 
+function crossingCount(objectives: MapObjective[], connections: MapConnection[], order: Map<string, number>): number {
+  const levelById = new Map(objectives.map((o) => [o.id, o.level]));
+  const vertical = connections.filter((c) => c.type === "vertical");
+  return vertical.flatMap((a, i) =>
+    vertical
+      .slice(i + 1)
+      .filter(
+        (b) =>
+          levelById.get(a.from) === levelById.get(b.from) &&
+          edgesCross(order.get(a.from)!, order.get(a.to)!, order.get(b.from)!, order.get(b.to)!),
+      ),
+  ).length;
+}
+
 describe("deriveConnectionType", () => {
   it("returns lateral for same-level edges", () => {
     expect(deriveConnectionType(1, 1)).toBe("lateral");
@@ -116,11 +130,49 @@ describe("computeMapOrder", () => {
     expect(order.get("B1")).toBeLessThan(order.get("B2")!);
     expect(order.get("C1")).toBeLessThan(order.get("C2")!);
 
-    const resolved = resolveConnections(connections, order, new Map(objectives.map((o) => [o.id, o.level])));
+    const resolved = resolveConnections(connections, order);
     // All 10 edges survive: both lateral edges (A1-A2, C1-C2) connect
-    // objectives that are adjacent in the final order, and no vertical
-    // crossing exists to throw on.
+    // objectives that are adjacent in the final order.
     expect(resolved).toHaveLength(10);
+    expect(crossingCount(objectives, resolved, order)).toBe(0);
+  });
+
+  it.each([
+    ["X listed first", ["X", "Y"]],
+    ["Y listed first", ["Y", "X"]],
+  ])("moves the bottom row when only that avoids a crossing (%s)", (_, topRow) => {
+    // 1 and 3 support X, 2 supports Y: with the bottom row left as 1, 2, 3
+    // the lines cross in either order of X and Y.
+    const rows: MapObjective[] = [
+      ...["1", "2", "3"].map((id) => ({ id, level: 0 })),
+      ...topRow.map((id) => ({ id, level: 1 })),
+    ];
+    const edges: MapConnection[] = [
+      { from: "1", to: "X", type: "vertical" },
+      { from: "2", to: "Y", type: "vertical" },
+      { from: "3", to: "X", type: "vertical" },
+    ];
+    const order = computeMapOrder(rows, edges);
+    expect(crossingCount(rows, edges, order)).toBe(0);
+    expect([...order].filter(([id]) => ["1", "2", "3"].includes(id)).map(([, i]) => i).sort()).toEqual([0, 1, 2]);
+  });
+
+  it("lays out two objectives that both support the same two, keeping every arrow and the one crossing", () => {
+    const rows: MapObjective[] = [
+      { id: "1", level: 0 },
+      { id: "2", level: 0 },
+      { id: "X", level: 1 },
+      { id: "Y", level: 1 },
+    ];
+    const edges: MapConnection[] = [
+      { from: "1", to: "X", type: "vertical" },
+      { from: "1", to: "Y", type: "vertical" },
+      { from: "2", to: "X", type: "vertical" },
+      { from: "2", to: "Y", type: "vertical" },
+    ];
+    const order = computeMapOrder(rows, edges);
+    expect(resolveConnections(edges, order)).toEqual(edges);
+    expect(crossingCount(rows, edges, order)).toBe(1);
   });
 
   it("still reaches a crossing-free layout when the input order would otherwise cross", () => {
@@ -172,12 +224,6 @@ describe("computeMapOrder", () => {
 });
 
 describe("resolveConnections", () => {
-  const levelById = new Map([
-    ["A1", 0],
-    ["A2", 0],
-    ["A3", 0],
-  ]);
-
   it("drops a lateral edge whose endpoints aren't adjacent in the final order", () => {
     const order = new Map([
       ["A1", 0],
@@ -185,7 +231,7 @@ describe("resolveConnections", () => {
       ["A3", 2],
     ]);
     const connections: MapConnection[] = [{ from: "A1", to: "A3", type: "lateral" }];
-    expect(resolveConnections(connections, order, levelById)).toEqual([]);
+    expect(resolveConnections(connections, order)).toEqual([]);
   });
 
   it("keeps a lateral edge whose endpoints are adjacent", () => {
@@ -195,16 +241,10 @@ describe("resolveConnections", () => {
       ["A3", 2],
     ]);
     const connections: MapConnection[] = [{ from: "A1", to: "A2", type: "lateral" }];
-    expect(resolveConnections(connections, order, levelById)).toEqual(connections);
+    expect(resolveConnections(connections, order)).toEqual(connections);
   });
 
-  it("throws when a vertical crossing survives", () => {
-    const crossingLevels = new Map([
-      ["S1", 0],
-      ["S2", 0],
-      ["T1", 1],
-      ["T2", 1],
-    ]);
+  it("keeps vertical connections that still cross", () => {
     // S1 is left of S2, but S1 targets T2 (right) while S2 targets T1
     // (left) — a genuine, unresolved crossing.
     const order = new Map([
@@ -217,6 +257,6 @@ describe("resolveConnections", () => {
       { from: "S1", to: "T2", type: "vertical" },
       { from: "S2", to: "T1", type: "vertical" },
     ];
-    expect(() => resolveConnections(connections, order, crossingLevels)).toThrow(/regenerating/);
+    expect(resolveConnections(connections, order)).toEqual(connections);
   });
 });

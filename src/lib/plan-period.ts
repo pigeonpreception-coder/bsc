@@ -9,3 +9,18 @@ export function computePeriodEnd(financialYearStart: string, years: number): str
   const end = new Date(Date.UTC(start.getUTCFullYear() + years, start.getUTCMonth(), start.getUTCDate() - 1));
   return end.toISOString().slice(0, 10);
 }
+
+/** Every calendar year the plan touches: one more than its length, unless it starts on 1 January. */
+export function planCalendarYears(financialYearStart: string, years: number): number[] {
+  const periodEnd = computePeriodEnd(financialYearStart, years);
+  if (!periodEnd) return [];
+  const startYear = Number(financialYearStart.slice(0, 4));
+  const endYear = Number(periodEnd.slice(0, 4));
+  return Array.from({ length: years + 1 }, (_, i) => startYear + i).filter((year) => year <= endYear);
+}
+
+/** yearMonth is "YYYY-MM". The months the plan starts and ends in both count. */
+export function isMonthInPlanPeriod(yearMonth: string, financialYearStart: string, years: number): boolean {
+  const periodEnd = computePeriodEnd(financialYearStart, years);
+  return !!periodEnd && yearMonth >= financialYearStart.slice(0, 7) && yearMonth <= periodEnd.slice(0, 7);
+}

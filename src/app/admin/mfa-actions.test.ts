@@ -1,14 +1,22 @@
 import { describe, it, expect, beforeEach, vi } from "vitest";
 
-const { getCurrentUserMock, singleMock, listFactorsMock, deleteFactorMock, writeAuditLogMock } = vi.hoisted(() => ({
+const {
+  getCurrentUserMock,
+  hasAal2SessionMock,
+  singleMock,
+  listFactorsMock,
+  deleteFactorMock,
+  writeAuditLogMock,
+} = vi.hoisted(() => ({
   getCurrentUserMock: vi.fn(),
+  hasAal2SessionMock: vi.fn(),
   singleMock: vi.fn(),
   listFactorsMock: vi.fn(),
   deleteFactorMock: vi.fn(),
   writeAuditLogMock: vi.fn(),
 }));
 
-vi.mock("@/lib/auth", () => ({ getCurrentUser: getCurrentUserMock }));
+vi.mock("@/lib/auth", () => ({ getCurrentUser: getCurrentUserMock, hasAal2Session: hasAal2SessionMock }));
 vi.mock("@/lib/audit-log", () => ({ writeAuditLog: writeAuditLogMock }));
 vi.mock("next/cache", () => ({ revalidatePath: vi.fn() }));
 vi.mock("@/lib/supabase/admin", () => ({
@@ -26,6 +34,7 @@ const companyAdmin = { id: "ca-1", email: "c@b.com", full_name: "CA", role: "com
 describe("resetUserMfaFactors", () => {
   beforeEach(() => {
     getCurrentUserMock.mockReset();
+    hasAal2SessionMock.mockReset().mockResolvedValue(true);
     singleMock.mockReset();
     listFactorsMock.mockReset();
     deleteFactorMock.mockReset();
@@ -36,6 +45,14 @@ describe("resetUserMfaFactors", () => {
     getCurrentUserMock.mockResolvedValue(companyAdmin);
     await expect(resetUserMfaFactors("target-1")).rejects.toThrow("Not authorized");
     expect(listFactorsMock).not.toHaveBeenCalled();
+  });
+
+  it("rejects a super_admin who has not passed the two-factor challenge, even for their own account", async () => {
+    getCurrentUserMock.mockResolvedValue(superAdmin);
+    hasAal2SessionMock.mockResolvedValue(false);
+    await expect(resetUserMfaFactors(superAdmin.id)).rejects.toThrow("Not authorized");
+    expect(listFactorsMock).not.toHaveBeenCalled();
+    expect(deleteFactorMock).not.toHaveBeenCalled();
   });
 
   it("deletes every factor for the target user and audit-logs the reset", async () => {

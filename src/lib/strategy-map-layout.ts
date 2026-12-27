@@ -1,11 +1,12 @@
 // Deterministic strategy-map layout: given objectives (each with a causal
 // "level", 0 = bottom) and the connections an LLM already decided between
-// them, compute a left-to-right order per row such that no connecting line
-// crosses another when rendered. This is plain combinatorial code on
-// purpose, not LLM reasoning — a well-established layered-graph-drawing
-// technique (barycenter + transpose, the same family Graphviz's `dot` uses)
-// is a far more reliable way to guarantee zero crossings than free-form
-// model output, especially as objective count grows.
+// them, compute a left-to-right order per row that avoids crossing lines
+// where it can. This is plain combinatorial code on purpose, not LLM
+// reasoning — a well-established layered-graph-drawing technique
+// (barycenter + transpose, the same family Graphviz's `dot` uses) is far
+// more reliable at this than free-form model output, especially as
+// objective count grows. Some maps can't be drawn without a crossing in any
+// order (two objectives that both support the same two objectives).
 
 export type MapObjective = { id: string; level: number };
 export type MapConnectionType = "vertical" | "lateral";
@@ -59,20 +60,25 @@ export function edgesCross(s1: number, t1: number, s2: number, t2: number): bool
   return (s1 < s2 && t1 > t2) || (s1 > s2 && t1 < t2);
 }
 
-function countCrossings(
-  rowOrder: string[],
-  belowIndex: Map<string, number>,
-  verticalEdges: { from: string; to: string }[],
-): number {
+type Edge = { from: string; to: string };
+
+// Edges run from the neighbouring row to rowOrder.
+function countCrossings(rowOrder: string[], neighbourOrder: string[], edges: Edge[]): number {
   const rowIndex = new Map(rowOrder.map((id, i) => [id, i]));
-  const relevant = verticalEdges.filter((e) => belowIndex.has(e.from) && rowIndex.has(e.to));
+  const neighbourIndex = new Map(neighbourOrder.map((id, i) => [id, i]));
+  const relevant = edges.filter((e) => neighbourIndex.has(e.from) && rowIndex.has(e.to));
   let count = 0;
   for (let i = 0; i < relevant.length; i++) {
     for (let j = i + 1; j < relevant.length; j++) {
       const e1 = relevant[i];
       const e2 = relevant[j];
       if (
-        edgesCross(belowIndex.get(e1.from)!, rowIndex.get(e1.to)!, belowIndex.get(e2.from)!, rowIndex.get(e2.to)!)
+        edgesCross(
+          neighbourIndex.get(e1.from)!,
+          rowIndex.get(e1.to)!,
+          neighbourIndex.get(e2.from)!,
+          rowIndex.get(e2.to)!,
+        )
       ) {
         count++;
       }
@@ -81,22 +87,19 @@ function countCrossings(
   return count;
 }
 
-// Adjacent-pair swap, repeated to a fixed point — reliably reaches zero
-// crossings for typical BSC row sizes (3-6 objectives). Only checks against
-// the row below, per the barycenter pass's own bottom-to-top direction;
-// edges between non-adjacent levels never occur (rejected upstream), so
-// this is a safe no-op for a row with no real level directly below it.
-function transposeRefine(rowOrder: string[], belowOrder: string[], verticalEdges: { from: string; to: string }[]): string[] {
-  const belowIndex = new Map(belowOrder.map((id, i) => [id, i]));
+// Adjacent-pair swap, repeated to a fixed point. Edges between non-adjacent
+// levels never occur (rejected upstream), so this is a safe no-op for a row
+// with no real level directly next to it.
+function transposeRefine(rowOrder: string[], neighbourOrder: string[], edges: Edge[]): string[] {
   let current = [...rowOrder];
   let improved = true;
   while (improved) {
     improved = false;
     for (let i = 0; i < current.length - 1; i++) {
-      const before = countCrossings(current, belowIndex, verticalEdges);
+      const before = countCrossings(current, neighbourOrder, edges);
       const swapped = [...current];
       [swapped[i], swapped[i + 1]] = [swapped[i + 1], swapped[i]];
-      const after = countCrossings(swapped, belowIndex, verticalEdges);
+      const after = countCrossings(swapped, neighbourOrder, edges);
       if (after < before) {
         current = swapped;
         improved = true;
@@ -107,97 +110,82 @@ function transposeRefine(rowOrder: string[], belowOrder: string[], verticalEdges
 }
 
 /**
- * Computes each objective's left-to-right position within its row.
- * Bottom row keeps its input order (§7.1 — "any reasonable order"). Each
- * row above is barycenter-sorted by the average position of its vertical
- * sources one level below, then transpose-refined. An objective with no
- * incoming vertical edge falls back to its own original index as the sort
- * key (not 0), so it doesn't collapse to the left edge — a stable sort
- * naturally keeps it near its original neighbours.
+ * Orders one row against a neighbouring row that stays fixed: sorted by the
+ * average position of each objective's connections in that row, then
+ * transpose-refined. An objective with no connection to it falls back to its
+ * own index as the sort key (not 0), so it doesn't collapse to the left
+ * edge — ties keep their order, so it stays near its original neighbours.
+ * reverseTies swaps tied objectives instead, so a repeated pass can get past
+ * an order it would otherwise return to every time.
+ */
+function orderRow(row: string[], neighbourOrder: string[], edges: Edge[], reverseTies = false): string[] {
+  const sorted = row
+    .map((id, i) => {
+      const positions = edges
+        .filter((e) => e.to === id)
+        .map((e) => neighbourOrder.indexOf(e.from))
+        .filter((position) => position !== -1);
+      const barycenter = positions.length > 0 ? positions.reduce((a, b) => a + b, 0) / positions.length : i;
+      return { id, i, key: barycenter };
+    })
+    .sort((a, b) => a.key - b.key || (reverseTies ? b.i - a.i : a.i - b.i))
+    .map((x) => x.id);
+  return transposeRefine(sorted, neighbourOrder, edges);
+}
+
+const MAX_EXTRA_PASSES = 20;
+
+/**
+ * Computes each objective's left-to-right position within its row. The first
+ * pass keeps the bottom row's input order and orders each row above against
+ * the one below it. If lines still cross, further passes go down and up in
+ * turn, now moving the bottom row too, and the best order found is kept.
  */
 export function computeMapOrder(objectives: MapObjective[], connections: MapConnection[]): Map<string, number> {
   const levels = Array.from(new Set(objectives.map((o) => o.level))).sort((a, b) => a - b);
+  const upward: Edge[] = connections.filter((c) => c.type === "vertical");
+  const downward: Edge[] = upward.map((e) => ({ from: e.to, to: e.from }));
 
-  const verticalByTarget = new Map<string, string[]>();
-  const verticalEdges: { from: string; to: string }[] = [];
-  for (const c of connections) {
-    if (c.type !== "vertical") continue;
-    verticalEdges.push({ from: c.from, to: c.to });
-    const list = verticalByTarget.get(c.to) ?? [];
-    list.push(c.from);
-    verticalByTarget.set(c.to, list);
-  }
+  const rows = levels.map((level) => objectives.filter((o) => o.level === level).map((o) => o.id));
+  const orderAgainstRowBelow = (reverseTies = false) => {
+    for (let i = 1; i < rows.length; i++) rows[i] = orderRow(rows[i], rows[i - 1], upward, reverseTies);
+  };
+  const totalCrossings = () =>
+    rows.reduce((total, row, i) => (i === 0 ? 0 : total + countCrossings(row, rows[i - 1], upward)), 0);
 
-  const order = new Map<string, number>();
-  let previousRowOrder: string[] | null = null;
+  const orderAgainstRowAbove = (reverseTies: boolean) => {
+    for (let i = rows.length - 2; i >= 0; i--) rows[i] = orderRow(rows[i], rows[i + 1], downward, reverseTies);
+  };
 
-  for (const level of levels) {
-    const idsAtLevel = objectives.filter((o) => o.level === level).map((o) => o.id);
-
-    let rowOrder: string[];
-    if (previousRowOrder === null) {
-      rowOrder = idsAtLevel;
-    } else {
-      rowOrder = idsAtLevel
-        .map((id, i) => {
-          const sources = verticalByTarget.get(id) ?? [];
-          const positions = sources.map((s) => order.get(s)).filter((p): p is number => p !== undefined);
-          const barycenter = positions.length > 0 ? positions.reduce((a, b) => a + b, 0) / positions.length : i;
-          return { id, key: barycenter };
-        })
-        .sort((a, b) => a.key - b.key)
-        .map((x) => x.id);
-      rowOrder = transposeRefine(rowOrder, previousRowOrder, verticalEdges);
+  orderAgainstRowBelow();
+  let best = [...rows];
+  let fewestCrossings = totalCrossings();
+  for (let pass = 0; pass < MAX_EXTRA_PASSES && fewestCrossings > 0; pass++) {
+    const reverseTies = pass % 4 < 2;
+    if (pass % 2 === 0) orderAgainstRowAbove(reverseTies);
+    else orderAgainstRowBelow(reverseTies);
+    const crossings = totalCrossings();
+    if (crossings < fewestCrossings) {
+      best = [...rows];
+      fewestCrossings = crossings;
     }
-
-    rowOrder.forEach((id, i) => order.set(id, i));
-    previousRowOrder = rowOrder;
   }
 
-  return order;
+  return new Map(best.flatMap((row) => row.map((id, i): [string, number] => [id, i])));
 }
 
 /**
  * Post-layout cleanup: drops any lateral edge whose endpoints didn't end up
  * immediately adjacent (§9 — a lateral edge may only connect neighbours;
  * re-running causal reasoning for just that edge is out of scope for a
- * first version, so it's simply excluded rather than re-prompted). Throws
- * if a vertical-edge crossing survives the transpose pass — this should be
- * rare for typical BSC row sizes; the caller is expected to surface this as
- * a "please regenerate" error, same as every other AI-output validation
- * failure in this codebase.
+ * first version, so it's simply excluded rather than re-prompted). Vertical
+ * edges are all kept, including any that still cross.
  */
-export function resolveConnections(
-  connections: MapConnection[],
-  order: Map<string, number>,
-  levelById: Map<string, number>,
-): MapConnection[] {
-  const resolved = connections.filter((c) => {
+export function resolveConnections(connections: MapConnection[], order: Map<string, number>): MapConnection[] {
+  return connections.filter((c) => {
     if (c.type !== "lateral") return true;
     const oa = order.get(c.from);
     const ob = order.get(c.to);
     return oa !== undefined && ob !== undefined && Math.abs(oa - ob) === 1;
   });
-
-  const levels = Array.from(new Set(levelById.values())).sort((a, b) => a - b);
-  for (let i = 0; i < levels.length - 1; i++) {
-    const lower = levels[i];
-    const upper = levels[i + 1];
-    const edgesHere = resolved.filter(
-      (c) => c.type === "vertical" && levelById.get(c.from) === lower && levelById.get(c.to) === upper,
-    );
-    for (let a = 0; a < edgesHere.length; a++) {
-      for (let b = a + 1; b < edgesHere.length; b++) {
-        const e1 = edgesHere[a];
-        const e2 = edgesHere[b];
-        if (edgesCross(order.get(e1.from)!, order.get(e1.to)!, order.get(e2.from)!, order.get(e2.to)!)) {
-          throw new Error(
-            "Strategy map layout couldn't resolve a line crossing between two objectives — please try regenerating.",
-          );
-        }
-      }
-    }
-  }
-
-  return resolved;
 }

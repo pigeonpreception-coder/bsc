@@ -2,6 +2,7 @@
 
 import { useState, useTransition } from "react";
 import { submitManagerFirstApproval, submitDivisionHeadFinalApproval } from "@/app/dashboard/scorecards/[id]/workflow-actions";
+import { actionErrorMessage } from "@/lib/user-error";
 
 type Level = "first" | "final";
 
@@ -24,7 +25,7 @@ export default function ApprovalControls({ scorecardId, level }: { scorecardId: 
         setRejecting(false);
         setReason("");
       } catch (err) {
-        setError(err instanceof Error ? err.message : "Something went wrong. Please try again.");
+        setError(actionErrorMessage(err));
       }
     });
   };

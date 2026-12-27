@@ -1,5 +1,11 @@
 import { describe, it, expect } from "vitest";
-import { resolveApprovalChainFromPositions, listPendingApprovalsForUser, type OrgPositionLite } from "./approval-hierarchy";
+import {
+  BOARD_MEMBER_NOT_LINKED_MESSAGE,
+  HIERARCHY_NOT_CONFIGURED_MESSAGE,
+  listPendingApprovalsForUser,
+  resolveApprovalChainFromPositions,
+  type OrgPositionLite,
+} from "./approval-hierarchy";
 
 // A realistic tree: board -> executive (COO) -> non_executive (Sales dept)
 // -> section_supervisor (Section) -> individual_staff (owner).
@@ -86,6 +92,61 @@ describe("resolveApprovalChainFromPositions", () => {
     const owner: OrgPositionLite = { id: "owner", user_id: "owner-user", reports_to_id: "a", position_type: "individual_staff" };
     const chain = resolveApprovalChainFromPositions([a, b, owner], "owner-user");
     expect(chain.blockedReason).toBeTruthy();
+  });
+});
+
+describe("the top of the organisation, approved by the Board", () => {
+  it("has the linked board member give both approvals to whoever reports to the Board", () => {
+    const chain = resolveApprovalChainFromPositions(fullTree, "coo-user");
+    expect(chain).toMatchObject({ firstApproverId: "board-user", finalApproverId: "board-user", sameApprover: true, blockedReason: null });
+  });
+
+  it("says a board member is missing when nobody is linked to the Board", () => {
+    const chain = resolveApprovalChainFromPositions([{ ...board, user_id: null }, coo], "coo-user");
+    expect(chain).toMatchObject({ firstApproverId: null, finalApproverId: null, blockedReason: BOARD_MEMBER_NOT_LINKED_MESSAGE });
+  });
+
+  it("does not bring the Board into anyone else's approvals", () => {
+    const deptUnderBoard: OrgPositionLite = { ...salesDept, reports_to_id: "board" };
+    const chain = resolveApprovalChainFromPositions([board, deptUnderBoard, section, staff], "staff-user");
+    expect(chain.blockedReason).toBe(HIERARCHY_NOT_CONFIGURED_MESSAGE);
+  });
+});
+
+describe("a scorecard whose owner has changed position", () => {
+  const inPositions = (holders: Record<string, string | null>) =>
+    fullTree.map((p) => (p.id in holders ? { ...p, user_id: holders[p.id] } : p));
+
+  it("is still approved by the managers of the position it was made for", () => {
+    const unlinked = resolveApprovalChainFromPositions(inPositions({ "staff-pos": null }), "staff-user", "staff-pos");
+    expect(unlinked).toMatchObject({ firstApproverId: "supervisor-user", finalApproverId: "coo-user" });
+
+    const successor = resolveApprovalChainFromPositions(inPositions({ "staff-pos": "successor" }), "staff-user", "staff-pos");
+    expect(successor).toMatchObject({ firstApproverId: "supervisor-user", finalApproverId: "coo-user" });
+  });
+
+  it("goes to the managers above them when the owner now holds the approver's position", () => {
+    const promoted = inPositions({ "staff-pos": null, section: "staff-user" });
+    expect(resolveApprovalChainFromPositions(promoted, "staff-user", "staff-pos")).toMatchObject({
+      firstApproverId: "dept-head-user",
+      finalApproverId: "coo-user",
+    });
+    const toTheTop = inPositions({ "staff-pos": null, coo: "staff-user" });
+    expect(resolveApprovalChainFromPositions(toTheTop, "staff-user", "staff-pos")).toMatchObject({
+      firstApproverId: "board-user",
+      finalApproverId: "board-user",
+    });
+  });
+
+  it("goes by the owner's own position when the scorecard's no longer exists", () => {
+    expect(resolveApprovalChainFromPositions(fullTree, "staff-user", "gone")).toMatchObject({ firstApproverId: "supervisor-user" });
+  });
+
+  it("shows up on the approver's list", () => {
+    const item = { id: "sc", ownerId: "staff-user", positionId: "staff-pos", workflowStatus: "pending_manager_review" };
+    expect(listPendingApprovalsForUser(inPositions({ "staff-pos": null }), [item], "supervisor-user")).toEqual([
+      { itemId: "sc", level: "first" },
+    ]);
   });
 });
 

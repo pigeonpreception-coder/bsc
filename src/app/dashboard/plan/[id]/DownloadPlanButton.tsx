@@ -1,6 +1,7 @@
 "use client";
 
 import { useState, useTransition } from "react";
+import { actionErrorMessage } from "@/lib/user-error";
 
 export default function DownloadPlanButton({
   action,
@@ -18,7 +19,7 @@ export default function DownloadPlanButton({
         const generated = await action();
         setResult(generated);
       } catch (err) {
-        setError(err instanceof Error ? err.message : "Something went wrong. Please try again.");
+        setError(actionErrorMessage(err));
       }
     });
   };
@@ -47,6 +48,12 @@ export default function DownloadPlanButton({
             </a>
           )}
         </div>
+      )}
+      {result && !result.pdfUrl && (
+        <p className="mt-2 text-sm text-amber-600">
+          The PDF could not be made this time, so only the Word version is available. You can try again, or open the
+          Word version and save it as a PDF.
+        </p>
       )}
     </div>
   );

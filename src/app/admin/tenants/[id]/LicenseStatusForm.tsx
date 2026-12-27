@@ -2,6 +2,7 @@
 
 import { useState, useTransition } from "react";
 import { setLicenseStatus } from "@/app/admin/actions";
+import { actionErrorMessage } from "@/lib/user-error";
 
 const STATUS_OPTIONS = [
   { value: "active", label: "Active" },
@@ -34,7 +35,7 @@ export default function LicenseStatusForm({
       try {
         await setLicenseStatus(tenantId, status);
       } catch (err) {
-        setError(err instanceof Error ? err.message : "Something went wrong. Please try again.");
+        setError(actionErrorMessage(err));
       }
     });
   };

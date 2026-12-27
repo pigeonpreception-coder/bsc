@@ -1,12 +1,9 @@
 import "server-only";
 import { lookup as dnsLookup } from "dns/promises";
+import { MAX_SUPPORTING_DOCUMENTS } from "@/app/dashboard/questionnaire/constants";
 import { createAdminClient } from "@/lib/supabase/admin";
 
 const MAX_EXTRACTED_CHARS = 8000;
-
-// An unbounded loop over supporting documents could balloon the prompt
-// size and request latency if a client uploads a large batch of files.
-const MAX_SUPPORTING_DOCUMENTS = 5;
 
 // ─── Website-fetch SSRF guards ─────────────────────────────────
 // website_url is a tenant-supplied string fetched server-side (see
@@ -269,8 +266,12 @@ export function isPathOwnedByTenant(path: string, tenantId: string): boolean {
  * for this plan (company profile, existing Strategic Plan draft, any other
  * supporting documents, and the company website) — the shared context
  * block used by every AI generation step that reads a company's intake.
+ * unreadFiles names the uploads that contributed nothing, so the user can
+ * be told.
  */
-export async function buildUploadedDocumentContext(plan: PlanDocumentFields): Promise<string> {
+export async function buildUploadedDocumentContext(
+  plan: PlanDocumentFields,
+): Promise<{ text: string; unreadFiles: string[] }> {
   const admin = createAdminClient();
 
   async function extractUploaded(path: string): Promise<string | null> {
@@ -281,23 +282,31 @@ export async function buildUploadedDocumentContext(plan: PlanDocumentFields): Pr
     return extractDocumentText(buffer, path);
   }
 
+  // Stored as "<tenant>/<folder>/<timestamp>-<original name>".
+  const originalName = (path: string) => path.split("/").pop()!.replace(/^\d+-/, "");
+
   let context = "";
+  const unreadFiles: string[] = [];
   if (plan.company_profile_url) {
     const text = await extractUploaded(plan.company_profile_url);
     if (text) context += `\n\nExcerpt from uploaded company profile document:\n${text}`;
+    else unreadFiles.push(originalName(plan.company_profile_url));
   }
   if (plan.strategic_plan_document_url) {
     const text = await extractUploaded(plan.strategic_plan_document_url);
     if (text) context += `\n\nExcerpt from uploaded existing draft Strategic Plan:\n${text}`;
+    else unreadFiles.push(originalName(plan.strategic_plan_document_url));
   }
-  for (const doc of (plan.supporting_documents ?? []).slice(0, MAX_SUPPORTING_DOCUMENTS)) {
-    if (!doc.url) continue;
+  const supportingDocuments = (plan.supporting_documents ?? []).filter((doc) => doc.url);
+  for (const doc of supportingDocuments.slice(0, MAX_SUPPORTING_DOCUMENTS)) {
     const text = await extractUploaded(doc.url);
     if (text) context += `\n\nExcerpt from uploaded supporting document "${doc.fileName}":\n${text}`;
+    else unreadFiles.push(doc.fileName);
   }
+  unreadFiles.push(...supportingDocuments.slice(MAX_SUPPORTING_DOCUMENTS).map((doc) => doc.fileName));
   if (plan.website_url) {
     const text = await fetchWebsiteText(plan.website_url);
     if (text) context += `\n\nExcerpt from company website (${plan.website_url}):\n${text}`;
   }
-  return context;
+  return { text: context, unreadFiles };
 }

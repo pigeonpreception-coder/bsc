@@ -3,6 +3,7 @@ import { createAnthropicClient, CLAUDE_MODEL, friendlyAnthropicError } from "@/l
 import { createAdminClient } from "@/lib/supabase/admin";
 import { buildCompanyContextBlock } from "@/lib/plan-document-generation";
 import { CANONICAL_PERSPECTIVES } from "@/lib/scorecard";
+import { UserError } from "@/lib/user-error";
 
 const MIN_OBJECTIVES = 16;
 const MAX_OBJECTIVES = 24;
@@ -92,7 +93,7 @@ Call the submit_corporate_objectives tool with your answer.`;
   const { objectives } = toolUse.input as { objectives: GeneratedObjective[] };
 
   if (objectives.length < MIN_OBJECTIVES || objectives.length > MAX_OBJECTIVES) {
-    throw new Error(
+    throw new UserError(
       `AI returned ${objectives.length} corporate objectives — must be between ${MIN_OBJECTIVES} and ${MAX_OBJECTIVES}. Please try regenerating.`,
     );
   }
@@ -103,7 +104,7 @@ Call the submit_corporate_objectives tool with your answer.`;
   for (const perspective of CANONICAL_PERSPECTIVES) {
     const count = countByPerspective.get(perspective) ?? 0;
     if (count < MIN_OBJECTIVES_PER_PERSPECTIVE) {
-      throw new Error(
+      throw new UserError(
         `AI gave the "${perspective}" perspective only ${count} objective(s) — every perspective needs at least ${MIN_OBJECTIVES_PER_PERSPECTIVE}. Please try regenerating.`,
       );
     }
@@ -226,14 +227,14 @@ Call the submit_strategic_themes tool with your answer.`;
   const { strategic_themes: themes } = toolUse.input as { strategic_themes: GeneratedTheme[] };
 
   if (themes.length < MIN_THEMES || themes.length > MAX_THEMES) {
-    throw new Error(
+    throw new UserError(
       `AI returned ${themes.length} strategic themes — must be between ${MIN_THEMES} and ${MAX_THEMES}. Please try regenerating.`,
     );
   }
   const expectedNumbers = Array.from({ length: themes.length }, (_, i) => i + 1);
   const actualNumbers = themes.map((t) => t.theme_number).sort((a, b) => a - b);
   if (JSON.stringify(actualNumbers) !== JSON.stringify(expectedNumbers)) {
-    throw new Error(
+    throw new UserError(
       `AI numbered its ${themes.length} strategic themes as [${actualNumbers.join(", ")}] instead of sequentially from 1 — please try regenerating.`,
     );
   }
@@ -366,7 +367,7 @@ Call the submit_theme_alignment tool with your answer, covering every objective 
   const themeNumbersByObjectiveNumber = new Map(alignments.map((a) => [a.objective_number, a.theme_numbers]));
   const missing = objectives.map((_, i) => i + 1).filter((n) => !themeNumbersByObjectiveNumber.has(n));
   if (missing.length > 0) {
-    throw new Error(`AI did not align objective(s) ${missing.join(", ")} to any theme — please try regenerating.`);
+    throw new UserError(`AI did not align objective(s) ${missing.join(", ")} to any theme — please try regenerating.`);
   }
 
   const themeIdByNumber = new Map(themes.map((t) => [t.themeNumber, t.id]));

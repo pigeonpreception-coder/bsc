@@ -17,11 +17,19 @@ vi.mock("@/lib/supabase/admin", () => ({
       if (table === "tenants") {
         return { select: () => ({ eq: () => ({ maybeSingle: tenantMaybeSingleMock }) }) };
       }
-      const chain: { eq: () => typeof chain; order: () => typeof chain; limit: () => typeof chain; then: (r: (v: unknown) => void) => void } = {
+      let from = 0;
+      const chain: { eq: () => typeof chain; order: () => typeof chain; range: (a: number) => typeof chain; then: (r: (v: unknown) => void) => void } = {
         eq: () => chain,
         order: () => chain,
-        limit: () => chain,
-        then: (resolve) => resolve(tableRowsMock(table)),
+        range: (a) => {
+          from = a;
+          return chain;
+        },
+        // Like the real API, never more than 1,000 rows per request.
+        then: (resolve) => {
+          const { data, error = null } = tableRowsMock(table);
+          resolve({ data: data?.slice(from, from + 1000) ?? null, error });
+        },
       };
       return { select: () => chain };
     },
@@ -88,5 +96,40 @@ describe("exportTenantData", () => {
     expect(payload.scorecard_rows).toEqual([{ id: "row-1", kpi: "Revenue" }]);
     expect(payload).toHaveProperty("exported_at");
     expect(payload).toHaveProperty("audit_log");
+  });
+
+  it("exports the whole audit trail and states the row count of every table", async () => {
+    const trail = Array.from({ length: 6200 }, (_, id) => ({ id }));
+    tableRowsMock.mockImplementation((table: string) => ({ data: table === "audit_log" ? trail : [{ id: "only" }] }));
+
+    await exportTenantData();
+
+    const [, , buffer] = uploadMock.mock.calls[0];
+    const payload = JSON.parse((buffer as Buffer).toString("utf-8"));
+    expect(payload.audit_log).toEqual(trail);
+    expect(payload.row_counts).toEqual({
+      strategic_plans: 1,
+      org_positions: 1,
+      scorecards: 1,
+      scorecard_rows: 1,
+      users: 1,
+      audit_log: 6200,
+    });
+  });
+
+  it.each(["strategic_plans", "org_positions", "scorecards", "scorecard_rows", "users", "audit_log"])(
+    "fails instead of exporting an incomplete file when %s can't be read",
+    async (failing) => {
+      tableRowsMock.mockImplementation((table: string) =>
+        table === failing ? { data: null, error: new Error("read failed") } : { data: [] },
+      );
+      await expect(exportTenantData()).rejects.toThrow("read failed");
+      expect(uploadMock).not.toHaveBeenCalled();
+    },
+  );
+
+  it("reports a failed tenant read as such, not as a missing tenant", async () => {
+    tenantMaybeSingleMock.mockResolvedValue({ data: null, error: new Error("timeout") });
+    await expect(exportTenantData()).rejects.toThrow("timeout");
   });
 });

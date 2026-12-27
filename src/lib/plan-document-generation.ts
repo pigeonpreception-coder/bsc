@@ -2,6 +2,7 @@ import "server-only";
 import { createAnthropicClient, CLAUDE_MODEL, friendlyAnthropicError } from "@/lib/anthropic";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { buildUploadedDocumentContext } from "@/lib/document-extract";
+import { UserError } from "@/lib/user-error";
 import { getPlanTemplate, flattenSections, type PlanSectionTemplateNode } from "@/lib/plan-templates/registry";
 import type { CascadingEntry } from "@/app/dashboard/questionnaire/CascadingList";
 import type { StatusRowEntry } from "@/app/dashboard/questionnaire/StatusRowList";
@@ -48,18 +49,22 @@ type GeneratedSection = {
   parent_section_number?: string;
 };
 
+type PlanIntake = Record<string, unknown> & {
+  tenant_id: string;
+  company_profile_url: string | null;
+  strategic_plan_document_url: string | null;
+  supporting_documents: { url: string; fileName: string }[] | null;
+  website_url: string | null;
+};
+
 // The Business & Strategic Profile intake fields every plan-generation
 // prompt needs — shared so Sections 1-4, Strategic Themes, and any future
 // generation step describe the same company the same way.
-export async function buildCompanyContextBlock(
-  plan: Record<string, unknown> & {
-    tenant_id: string;
-    company_profile_url: string | null;
-    strategic_plan_document_url: string | null;
-    supporting_documents: { url: string; fileName: string }[] | null;
-    website_url: string | null;
-  },
-): Promise<string> {
+export async function buildCompanyContextBlock(plan: PlanIntake): Promise<string> {
+  return (await buildCompanyContext(plan)).text;
+}
+
+async function buildCompanyContext(plan: PlanIntake): Promise<{ text: string; unreadFiles: string[] }> {
   const values = (plan.values as CascadingEntry[] | null) ?? [];
   const priorities = (plan.strategic_priorities as CascadingEntry[] | null) ?? [];
   const customers = (plan.key_customers as StatusRowEntry[] | null) ?? [];
@@ -67,9 +72,9 @@ export async function buildCompanyContextBlock(
   const productsServices = (plan.key_products_services as StatusRowEntry[] | null) ?? [];
   const industryLine = plan.industry === "Others" ? plan.industry_other : plan.industry;
   const sectorLine = plan.sector === "Others" ? plan.sector_other : plan.sector;
-  const documentContext = await buildUploadedDocumentContext(plan);
+  const { text: documentContext, unreadFiles } = await buildUploadedDocumentContext(plan);
 
-  return `Industry: ${industryLine ?? "n/a"}
+  const text = `Industry: ${industryLine ?? "n/a"}
 Sector: ${sectorLine ?? "n/a"}
 Vision: ${plan.vision ?? "n/a"}
 Mission: ${plan.mission ?? "n/a"}
@@ -85,6 +90,7 @@ Key customer segments: ${customers.filter((c) => c.description).map((c) => `${c.
 Key stakeholders: ${stakeholders.filter((s) => s.description).map((s) => `${s.description} (${s.status})`).join("; ") || "n/a"}
 Key/core products & services: ${productsServices.filter((p) => p.description).map((p) => `${p.description} (${p.status})`).join("; ") || "n/a"}
 Additional context: ${plan.additional_info || "n/a"}${documentContext}`;
+  return { text, unreadFiles };
 }
 
 // tenantId is asserted internally rather than trusted from the caller — see
@@ -132,7 +138,7 @@ export async function generatePlanDocumentSections(
 
   const industryLine = plan.industry === "Others" ? plan.industry_other : plan.industry;
   const sectorLine = plan.sector === "Others" ? plan.sector_other : plan.sector;
-  const companyContext = await buildCompanyContextBlock(plan);
+  const { text: companyContext, unreadFiles } = await buildCompanyContext(plan);
 
   const sectionList = nodesToWrite
     .map((n) => {
@@ -189,7 +195,7 @@ Call the submit_plan_sections tool with your answer.`;
   // truncated one.
   const missing = nodesToWrite.filter((n) => !contentByNumber.get(n.number)?.trim());
   if (missing.length > 0) {
-    throw new Error(
+    throw new UserError(
       `The AI didn't return content for: ${missing.map((n) => `${n.number} ${n.title}`).join(", ")}. Please try regenerating.`,
     );
   }
@@ -277,5 +283,5 @@ Call the submit_plan_sections tool with your answer.`;
     await insertNode(node, null);
   }
 
-  return { sectionsWritten: contentByNumber.size + extraSections.length };
+  return { sectionsWritten: contentByNumber.size + extraSections.length, unreadFiles };
 }

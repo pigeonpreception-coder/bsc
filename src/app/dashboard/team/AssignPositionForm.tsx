@@ -3,6 +3,7 @@
 import { useState, useTransition } from "react";
 import { assignPosition } from "./actions";
 import type { UnfilledPosition } from "./AddTeamMemberForm";
+import { actionErrorMessage } from "@/lib/user-error";
 
 export default function AssignPositionForm({
   userId,
@@ -34,7 +35,7 @@ export default function AssignPositionForm({
       try {
         await assignPosition(formData);
       } catch (err) {
-        setError(err instanceof Error ? err.message : "Something went wrong. Please try again.");
+        setError(actionErrorMessage(err));
       }
     });
   };

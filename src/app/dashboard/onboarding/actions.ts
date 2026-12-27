@@ -224,10 +224,11 @@ async function saveHierarchyTree(
     else if (node.positionType === "section_supervisor") bscLevel = "section";
     else bscLevel = "individual";
 
-    const customFieldsObj: Record<string, string> = {};
-    for (const cf of node.customFields) {
-      if (cf.label.trim()) customFieldsObj[cf.label] = cf.value;
-    }
+    // The labels are typed by the user: fromEntries keeps one like "__proto__"
+    // as ordinary data, where an assignment would not.
+    const customFieldsObj: Record<string, string> = Object.fromEntries(
+      node.customFields.filter((cf) => cf.label.trim()).map((cf) => [cf.label, cf.value]),
+    );
 
     const entry: Record<string, unknown> = {
       id: dbId,

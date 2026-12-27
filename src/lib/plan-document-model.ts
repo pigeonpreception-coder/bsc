@@ -2,6 +2,7 @@ import "server-only";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { getCorporateBscView, type CorporateBscView } from "@/lib/corporate-bsc-view";
 import { getOrgStructureView, type OrgStructureNode } from "@/lib/org-structure-view";
+import { compareSections } from "@/lib/plan-document-order";
 
 // The one shared representation of "the whole document" that every export
 // format (Word, PDF, and eventually the in-app viewer) renders from, so
@@ -42,7 +43,7 @@ export async function buildPlanDocumentModel(planId: string, tenantId: string): 
 
   const { data: rows, error: sectionsError } = await supabase
     .from("plan_sections")
-    .select("section_number, section_title, depth, content, is_placeholder, is_dynamic")
+    .select("section_number, section_title, depth, content, is_placeholder, is_dynamic, sort_order")
     .eq("plan_id", planId)
     .order("sort_order", { ascending: true });
   if (sectionsError) throw sectionsError;
@@ -52,7 +53,7 @@ export async function buildPlanDocumentModel(planId: string, tenantId: string): 
     getOrgStructureView(plan.tenant_id),
   ]);
 
-  const sections: PlanDocumentSection[] = (rows ?? []).map((row) => ({
+  const sections: PlanDocumentSection[] = (rows ?? []).sort(compareSections).map((row) => ({
     number: row.section_number,
     title: row.section_title,
     depth: row.depth as 1 | 2 | 3,

@@ -1,5 +1,36 @@
 import { describe, it, expect } from "vitest";
-import { isPublicPath, needsMfaChallenge, needsMandatoryMfaEnrollment } from "./middleware";
+import { unstable_doesMiddlewareMatch } from "next/experimental/testing/server";
+import { config } from "../../../middleware";
+import {
+  assuranceFromServerFactors,
+  isPublicPath,
+  needsMfaChallenge,
+  needsMandatoryMfaEnrollment,
+} from "./middleware";
+
+describe("middleware matcher", () => {
+  const runsOn = (url: string) => unstable_doesMiddlewareMatch({ config, url });
+
+  it.each([
+    "/",
+    "/login",
+    "/admin",
+    "/dashboard/team",
+    "/admin/tenants/x.png",
+    "/dashboard/scorecards/x.png",
+    "/dashboard/plan/x.webp",
+    "/dashboard/plan/x.svg?y=1",
+  ])("runs on %s", (path) => {
+    expect(runsOn(path)).toBe(true);
+  });
+
+  it.each(["/vercel.svg", "/favicon.ico", "/_next/static/media/logo.png", "/_next/static/chunks/main.js", "/_next/image"])(
+    "skips the static file %s",
+    (path) => {
+      expect(runsOn(path)).toBe(false);
+    },
+  );
+});
 
 describe("isPublicPath", () => {
   it("treats /login, /signup, and /auth as public", () => {
@@ -19,6 +50,36 @@ describe("isPublicPath", () => {
     expect(isPublicPath("/dashboard")).toBe(false);
     expect(isPublicPath("/dashboard/plan/123")).toBe(false);
     expect(isPublicPath("/")).toBe(false);
+  });
+});
+
+describe("assuranceFromServerFactors", () => {
+  const totp = { factor_type: "totp", status: "verified" };
+
+  it("asks for the challenge when the server has a factor the cookie leaves out", () => {
+    const aal = assuranceFromServerFactors({ currentLevel: "aal1", nextLevel: "aal1" }, [totp]);
+    expect(needsMfaChallenge(aal)).toBe(true);
+  });
+
+  it("does not ask when the cookie still lists a factor the server no longer has", () => {
+    for (const factors of [[], undefined]) {
+      const aal = assuranceFromServerFactors({ currentLevel: "aal1", nextLevel: "aal2" }, factors);
+      expect(needsMfaChallenge(aal)).toBe(false);
+      expect(needsMandatoryMfaEnrollment("company_admin", aal, "/dashboard")).toBe(true);
+    }
+  });
+
+  it("ignores a factor whose enrolment was never finished", () => {
+    const aal = assuranceFromServerFactors({ currentLevel: "aal1", nextLevel: "aal1" }, [{ ...totp, status: "unverified" }]);
+    expect(needsMfaChallenge(aal)).toBe(false);
+  });
+
+  it("leaves a session that already passed the challenge alone, and a failed lookup empty", () => {
+    expect(assuranceFromServerFactors({ currentLevel: "aal2", nextLevel: "aal2" }, [totp])).toEqual({
+      currentLevel: "aal2",
+      nextLevel: "aal2",
+    });
+    expect(assuranceFromServerFactors(null, [totp])).toBeNull();
   });
 });
 
@@ -59,6 +120,10 @@ describe("needsMandatoryMfaEnrollment", () => {
 
   it("does not loop into the enrollment page itself", () => {
     expect(needsMandatoryMfaEnrollment("company_admin", unenrolled, "/account")).toBe(false);
+  });
+
+  it("lets the root redirect run, so an unenrolled admin whose access is blocked can be signed out", () => {
+    expect(needsMandatoryMfaEnrollment("company_admin", unenrolled, "/")).toBe(false);
   });
 
   it("does not require enrollment once a factor exists, even before the challenge is cleared", () => {

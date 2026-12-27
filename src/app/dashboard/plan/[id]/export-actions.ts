@@ -1,5 +1,6 @@
 "use server";
 
+import * as Sentry from "@sentry/nextjs";
 import { revalidatePath } from "next/cache";
 import { requireCompanyAdminForPlan } from "./shared";
 import { createAdminClient } from "@/lib/supabase/admin";
@@ -37,32 +38,45 @@ async function pruneOldVersions(
     );
 }
 
-export async function downloadStrategicPlan(planId: string) {
+export async function downloadStrategicPlan(planId: string): Promise<{ docxUrl: string; pdfUrl?: string }> {
   const { user, plan } = await requireCompanyAdminForPlan(planId);
   const admin = createAdminClient();
 
   const model = await buildPlanDocumentModel(planId, plan.tenant_id);
-  const [docxBuffer, pdfBuffer] = await Promise.all([renderPlanDocx(model), renderPlanPdf(model)]);
 
   const timestamp = Date.now();
   const docxPath = `${plan.tenant_id}/strategic-plan-documents/${planId}-${timestamp}.docx`;
-  const pdfPath = `${plan.tenant_id}/strategic-plan-documents/${planId}-${timestamp}.pdf`;
 
-  const [docxUpload, pdfUpload] = await Promise.all([
-    admin.storage
-      .from("company-documents")
-      .upload(docxPath, docxBuffer, {
-        contentType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-      }),
-    admin.storage.from("company-documents").upload(pdfPath, pdfBuffer, { contentType: "application/pdf" }),
-  ]);
-  if (docxUpload.error) throw docxUpload.error;
-  if (pdfUpload.error) throw pdfUpload.error;
+  async function saveDocx() {
+    const { error } = await admin.storage.from("company-documents").upload(docxPath, await renderPlanDocx(model), {
+      contentType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    });
+    if (error) throw error;
+  }
 
-  const { error: logError } = await admin.from("plan_documents").insert([
-    { tenant_id: plan.tenant_id, plan_id: planId, document_type: "docx", file_url: docxPath, generated_by: user.id },
-    { tenant_id: plan.tenant_id, plan_id: planId, document_type: "pdf", file_url: pdfPath, generated_by: user.id },
-  ]);
+  // The PDF needs a browser on the server, which can fail on its own. The
+  // Word file is still worth having then, so this reports instead of throwing.
+  async function savePdf(): Promise<string | null> {
+    const path = `${plan.tenant_id}/strategic-plan-documents/${planId}-${timestamp}.pdf`;
+    try {
+      const { error } = await admin.storage
+        .from("company-documents")
+        .upload(path, await renderPlanPdf(model), { contentType: "application/pdf" });
+      if (error) throw error;
+      return path;
+    } catch (err) {
+      Sentry.captureException(err, { extra: { context: "plan PDF export", planId } });
+      return null;
+    }
+  }
+
+  const [pdfPath] = await Promise.all([savePdf(), saveDocx()]);
+
+  const documents = [{ document_type: "docx", file_url: docxPath }];
+  if (pdfPath) documents.push({ document_type: "pdf", file_url: pdfPath });
+  const { error: logError } = await admin
+    .from("plan_documents")
+    .insert(documents.map((d) => ({ ...d, tenant_id: plan.tenant_id, plan_id: planId, generated_by: user.id })));
   if (logError) throw logError;
 
   await pruneOldVersions(admin, planId, "docx");
@@ -78,13 +92,13 @@ export async function downloadStrategicPlan(planId: string) {
     new_value: { docx_path: docxPath, pdf_path: pdfPath },
   });
 
-  const [docxSigned, pdfSigned] = await Promise.all([
-    admin.storage.from("company-documents").createSignedUrl(docxPath, SIGNED_URL_TTL_SECONDS),
-    admin.storage.from("company-documents").createSignedUrl(pdfPath, SIGNED_URL_TTL_SECONDS),
-  ]);
-  if (docxSigned.error) throw docxSigned.error;
-  if (pdfSigned.error) throw pdfSigned.error;
+  const signedUrl = async (path: string) => {
+    const { data, error } = await admin.storage.from("company-documents").createSignedUrl(path, SIGNED_URL_TTL_SECONDS);
+    if (error) throw error;
+    return data.signedUrl;
+  };
+  const [docxUrl, pdfUrl] = await Promise.all([signedUrl(docxPath), pdfPath ? signedUrl(pdfPath) : undefined]);
 
   revalidatePath(`/dashboard/plan/${planId}`);
-  return { docxUrl: docxSigned.data.signedUrl, pdfUrl: pdfSigned.data.signedUrl };
+  return { docxUrl, pdfUrl };
 }

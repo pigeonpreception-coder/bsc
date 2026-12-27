@@ -2,6 +2,7 @@
 
 import { useRef, useState, useTransition } from "react";
 import { assignTask } from "@/app/dashboard/task-actions";
+import { actionErrorMessage } from "@/lib/user-error";
 
 export default function AssignTaskForm({ assignees }: { assignees: { value: string; label: string }[] }) {
   const formRef = useRef<HTMLFormElement>(null);
@@ -15,7 +16,7 @@ export default function AssignTaskForm({ assignees }: { assignees: { value: stri
         await assignTask(formData);
         formRef.current?.reset();
       } catch (err) {
-        setError(err instanceof Error ? err.message : "Something went wrong. Please try again.");
+        setError(actionErrorMessage(err));
       }
     });
   };

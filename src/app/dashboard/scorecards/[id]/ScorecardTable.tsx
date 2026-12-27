@@ -19,6 +19,7 @@ import {
   OBJECTIVE_SHARED_COLUMNS,
   type FixedColumnKey,
 } from "@/lib/scorecard";
+import { actionErrorMessage } from "@/lib/user-error";
 
 export type ScorecardRow = {
   id: string;
@@ -224,7 +225,7 @@ export default function ScorecardTable({
       try {
         await action();
       } catch (err) {
-        setActionError(err instanceof Error ? err.message : "Something went wrong. Please try again.");
+        setActionError(actionErrorMessage(err));
       }
     });
   };
@@ -290,7 +291,7 @@ export default function ScorecardTable({
             {rows.map((row, i) => {
               const canEditActual = row.canEditActual;
               const isNewObjective = i === 0 || objectiveKeyOf(row) !== objectiveKeyOf(rows[i - 1]);
-              const liveStatus = computeAutoStatus(row.actual, row.target, row.lower_is_better ?? false);
+              const liveStatus = computeAutoStatus(row.actual, row.target, row.lower_is_better ?? false, row.unit);
 
               return (
                 <tr key={row.id} className={isNewObjective ? "border-t-2 border-gray-200" : ""}>

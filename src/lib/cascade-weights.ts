@@ -1,3 +1,5 @@
+import { UserError } from "@/lib/user-error";
+
 /**
  * Shared by the settings page, form, and server action for cascade weight
  * configuration. Only the three tiers computeCompositeScore() (see
@@ -28,11 +30,11 @@ export function parseOwnWeightPercent(raw: FormDataEntryValue | null): number {
   // Number(null) is 0, not NaN — check explicitly so a missing field is
   // rejected rather than silently becoming a valid 0% weight.
   if (raw === null || raw === "") {
-    throw new Error("Weights must be a number between 0 and 100.");
+    throw new UserError("Weights must be a number between 0 and 100.");
   }
   const value = Number(raw);
   if (!Number.isFinite(value) || value < 0 || value > 100) {
-    throw new Error("Weights must be a number between 0 and 100.");
+    throw new UserError("Weights must be a number between 0 and 100.");
   }
   return Math.round(value);
 }

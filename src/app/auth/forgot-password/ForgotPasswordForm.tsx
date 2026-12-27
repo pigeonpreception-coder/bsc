@@ -2,6 +2,7 @@
 
 import { useState, useTransition } from "react";
 import { requestPasswordReset } from "./actions";
+import { actionErrorMessage } from "@/lib/user-error";
 
 export default function ForgotPasswordForm() {
   const [isPending, startTransition] = useTransition();
@@ -15,7 +16,7 @@ export default function ForgotPasswordForm() {
         await requestPasswordReset(formData);
         setSubmitted(true);
       } catch (err) {
-        setError(err instanceof Error ? err.message : "Something went wrong. Please try again.");
+        setError(actionErrorMessage(err));
       }
     });
   };

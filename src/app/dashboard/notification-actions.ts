@@ -3,10 +3,11 @@
 import { revalidatePath } from "next/cache";
 import { getCurrentUser } from "@/lib/auth";
 import { createClient } from "@/lib/supabase/server";
+import { UserError } from "@/lib/user-error";
 
 export async function markNotificationRead(notificationId: string) {
   const user = await getCurrentUser();
-  if (!user || !user.tenant_id) throw new Error("Not authorized");
+  if (!user || !user.tenant_id) throw new UserError("Not authorized");
 
   const supabase = await createClient();
   const { error } = await supabase
@@ -23,7 +24,7 @@ export async function markNotificationRead(notificationId: string) {
 
 export async function markAllNotificationsRead() {
   const user = await getCurrentUser();
-  if (!user || !user.tenant_id) throw new Error("Not authorized");
+  if (!user || !user.tenant_id) throw new UserError("Not authorized");
 
   const supabase = await createClient();
   const { error } = await supabase

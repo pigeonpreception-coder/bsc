@@ -128,10 +128,110 @@ export const FIXED_COLUMN_SEQUENCE = (Object.keys(FIXED_COLUMN_ORDER) as FixedCo
   (a, b) => FIXED_COLUMN_ORDER[a] - FIXED_COLUMN_ORDER[b],
 );
 
-function parseNumeric(value: string | null | undefined): number | null {
+const SCALES: Record<string, number> = {
+  k: 1e3,
+  thousand: 1e3,
+  m: 1e6,
+  mn: 1e6,
+  million: 1e6,
+  b: 1e9,
+  bn: 1e9,
+  billion: 1e9,
+  trillion: 1e12,
+};
+const SCALE = String.raw`(k|mn?|bn?|(?:thousand|million|billion|trillion)s?)(?![\p{L}\p{N}])`;
+
+// Spaces only join groups of exactly three digits, so "2026 100" stays two
+// numbers. A comma before one or two digits is a decimal comma, unless more
+// groups follow: "1,20,000" and the slip "1,2000" are whole numbers.
+const NUMBER = new RegExp(
+  String.raw`(\d{1,3}(?:,\d{2,3})*,\d{3,}(?![\d,])|\d{1,3}(?:,\d{3})+(?!\d)|\d{1,3}(?: \d{3})+(?!\d)|\d+)(\.\d+|,\d{1,2}(?![\d,]))?(?:( ?)${SCALE})?`,
+  "iu",
+);
+const UNIT_SCALE = new RegExp(String.raw`(?:^|[^\p{L}\p{N}])${SCALE}`, "iu");
+const CURRENCY = new RegExp(
+  String.raw`(^|[^\p{L}])(?:(?:US)?\$|[€£]|(?:RWF|FRW|USD|EUR|GBP|KES|KSH|UGX|TZS|BIF|CDF|ZAR|R)(?!\p{L}))`,
+  "iu",
+);
+const M_UNIT = /^\s*(?:m|min(?:ute)?s?|months?|met(?:re|er)s?)(?![\p{L}\p{N}])/iu;
+
+function scaleOf(word: string): number {
+  return SCALES[word.toLowerCase().replace(/s$/, "")];
+}
+
+type Reading = {
+  /** The number as written, with its sign. */
+  amount: number;
+  scale: number;
+  /** Whether the entry names its scale itself, rather than taking the unit's. */
+  ownScale: boolean;
+  isMoney: boolean;
+};
+
+function readNumber(value: string | null | undefined, unit?: string | null): Reading | null {
   if (!value) return null;
-  const match = value.replace(/,/g, "").match(/-?\d+(\.\d+)?/);
-  return match ? parseFloat(match[0]) : null;
+  const text = value.replace(/[^\S\r\n]/g, " ").replace(/\u2212/g, "-");
+  const match = text.match(NUMBER);
+  if (!match) return null;
+  const [token, digits, decimals = "", gap, word] = match;
+
+  // Outside money, "m" can also be minutes, months or metres: it is not a
+  // scale when the unit says so, or when it stands apart from the number.
+  const isMoney = CURRENCY.test(text) || CURRENCY.test(unit ?? "");
+  const isLengthOrTime = (w: string, apart: boolean) =>
+    !isMoney && /^mn?$/i.test(w) && (M_UNIT.test(unit ?? "") || (apart && w.length === 1));
+
+  const unitWord = unit?.match(UNIT_SCALE)?.[1];
+  const ownScale = Boolean(word) && !isLengthOrTime(word, gap !== "");
+  let scale = 1;
+  if (ownScale) scale = scaleOf(word);
+  else if (unitWord && !isLengthOrTime(unitWord, true)) scale = scaleOf(unitWord);
+
+  // "-$1,200" and the accounting form "(1,200)", with or without a currency.
+  const before = text.slice(0, match.index).replace(CURRENCY, "$1");
+  const after = text.slice(match.index! + token.length).replace(CURRENCY, "$1");
+  const isNegative =
+    /(?:^|[^\p{L}\p{N}])-$|^ *- *$/u.test(before) || (/^ *\( *$/.test(before) && /^ *%? *\)/.test(after));
+
+  const magnitude = parseFloat(digits.replace(/[, ]/g, "") + decimals.replace(",", "."));
+  return { amount: isNegative ? -magnitude : magnitude, scale, ownScale, isMoney };
+}
+
+/**
+ * The first number in a free-text entry, or null if there is none. A number
+ * without its own "million", "k" etc. takes the scale named in `unit`, so
+ * "800 million" and "1.2" in "RWF billion" can be compared.
+ */
+export function parseNumeric(value: string | null | undefined, unit?: string | null): number | null {
+  const reading = readNumber(value, unit);
+  return reading && reading.amount * reading.scale;
+}
+
+const MILLION = 1e6;
+
+/**
+ * The value of one entry of an actual/target pair. People mix notations: they
+ * write "650,000,000" next to "800" in "RWF million", or "650" next to
+ * "RWF 800 million". The other entry then shows which one is meant.
+ */
+function valueBeside(entry: Reading, other: Reading): number {
+  const { amount, scale } = entry;
+  const value = amount * scale;
+  const otherValue = Math.abs(other.amount * other.scale);
+  if (entry.ownScale || amount === 0 || otherValue === 0) return value;
+
+  // Written out in full although the unit says millions
+  if (scale >= MILLION && Math.abs(amount) >= MILLION) {
+    const distance = (v: number) => Math.abs(Math.log(Math.abs(v) / otherValue));
+    return distance(amount) < distance(value) ? amount : value;
+  }
+  // Shorthand for the other entry's millions. Only for money: 650 customers
+  // against a target of 1 million is a real figure, RWF 650 is not.
+  if (scale === 1 && other.ownScale && other.scale >= MILLION && (entry.isMoney || other.isMoney) && Math.abs(amount) < 1000) {
+    const inOtherScale = amount * other.scale;
+    if (Math.abs(inOtherScale) <= otherValue * 10) return inOtherScale;
+  }
+  return value;
 }
 
 /**
@@ -146,8 +246,9 @@ export function computeAutoStatus(
   actual: string | null,
   target: string | null,
   lowerIsBetter = false,
+  unit?: string | null,
 ): RowStatus {
-  const pct = computeProgressPercent(actual, target, lowerIsBetter);
+  const pct = computeProgressPercent(actual, target, lowerIsBetter, unit);
   if (pct === null) return "not_yet_measured";
   if (pct >= 95) return "on_track";
   if (pct >= 80) return "at_risk";
@@ -159,15 +260,20 @@ export function computeProgressPercent(
   actual: string | null,
   target: string | null,
   lowerIsBetter = false,
+  unit?: string | null,
 ): number | null {
-  const actualNum = parseNumeric(actual);
-  const targetNum = parseNumeric(target);
-  if (actualNum === null || targetNum === null) return null;
+  const actualReading = readNumber(actual, unit);
+  const targetReading = readNumber(target, unit);
+  if (!actualReading || !targetReading) return null;
+  const actualNum = valueBeside(actualReading, targetReading);
+  const targetNum = valueBeside(targetReading, actualReading);
   if (lowerIsBetter) {
     // Zero is the best possible result for a lower-is-better KPI (e.g. 0
     // complaints against a target of 5) — it's a real measurement, not a
     // missing one, so treat it as fully met rather than dividing by zero.
-    if (actualNum === 0) return 100;
+    // Below zero (e.g. under budget) is better still, but a ratio with a
+    // negative actual would come out negative.
+    if (actualNum === 0 || (actualNum < 0 && targetNum >= 0)) return 100;
     return (targetNum / actualNum) * 100;
   }
   if (targetNum === 0) return null;

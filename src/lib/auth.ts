@@ -67,3 +67,17 @@ export async function getCurrentUser(): Promise<CurrentUser | null> {
 
   return profile as CurrentUser | null;
 }
+
+/**
+ * True when this session has passed the two-factor challenge. For server code
+ * that uses the service role, where the aal2 rule in is_super_admin() never
+ * applies. Call it after getCurrentUser(), which is what verifies the token.
+ *
+ * Only currentLevel is read: it comes from the signed token, while nextLevel
+ * comes from the factor list in the caller's own cookie, which they can edit.
+ */
+export async function hasAal2Session(): Promise<boolean> {
+  const supabase = await createClient();
+  const { data } = await supabase.auth.mfa.getAuthenticatorAssuranceLevel();
+  return data?.currentLevel === "aal2";
+}

@@ -9,10 +9,16 @@ import { downloadStrategicPlan } from "./export-actions";
 import { CANONICAL_PERSPECTIVES } from "@/lib/scorecard";
 import { getCorporateBscView } from "@/lib/corporate-bsc-view";
 import { getOrgStructureView, type OrgStructureNode } from "@/lib/org-structure-view";
+import { compareSections } from "@/lib/plan-document-order";
 import { getStrategyMapView } from "@/lib/strategy-map-view";
 import ActionButton from "@/components/ActionButton";
 import DownloadPlanButton from "./DownloadPlanButton";
+import GenerateSectionsButton from "./GenerateSectionsButton";
 import StrategyMapDiagram from "./StrategyMapDiagram";
+
+// The actions on this page make several AI calls in a row, or render the PDF
+// in a browser, which can take longer than the platform's default limit.
+export const maxDuration = 300;
 
 type PlanSectionRow = {
   id: string;
@@ -44,15 +50,15 @@ export default async function PlanPage({ params }: { params: Promise<{ id: strin
   }
   async function handleGenerateDocumentIntro() {
     "use server";
-    await generatePlanDocumentIntro(id);
+    return (await generatePlanDocumentIntro(id)).unreadFiles;
   }
   async function handleGenerateSection5() {
     "use server";
-    await generatePlanSection5(id);
+    return (await generatePlanSection5(id)).unreadFiles;
   }
   async function handleGenerateDocumentClosing() {
     "use server";
-    await generatePlanDocumentClosing(id);
+    return (await generatePlanDocumentClosing(id)).unreadFiles;
   }
   async function handleGenerateStrategyMap() {
     "use server";
@@ -65,9 +71,10 @@ export default async function PlanPage({ params }: { params: Promise<{ id: strin
 
   const { data: planSections } = await supabase
     .from("plan_sections")
-    .select("id, section_number, section_title, depth, content, is_placeholder, is_dynamic")
+    .select("id, section_number, section_title, depth, content, is_placeholder, is_dynamic, sort_order")
     .eq("plan_id", id)
     .order("sort_order", { ascending: true });
+  planSections?.sort(compareSections);
 
   const { data: strategicThemes } = await supabase
     .from("strategic_themes")
@@ -162,36 +169,41 @@ export default async function PlanPage({ params }: { params: Promise<{ id: strin
           </div>
           {canManage && (
             <div className="flex flex-wrap gap-2">
-              <ActionButton
+              <GenerateSectionsButton
                 action={handleGenerateDocumentIntro}
                 pendingLabel="Generating… this can take a minute or two"
                 variant="secondary"
                 confirmMessage={hasIntro ? "Regenerate Sections 1–4? This replaces their current content." : undefined}
               >
                 {hasIntro ? "Regenerate Sections 1–4" : "Generate Sections 1–4"}
-              </ActionButton>
-              <ActionButton
+              </GenerateSectionsButton>
+              <GenerateSectionsButton
                 action={handleGenerateSection5}
                 pendingLabel="Generating… this runs 4 AI steps and can take a few minutes"
                 variant="secondary"
                 confirmMessage={
                   hasSection5
-                    ? scorecardCount
-                      ? "Regenerate Section 5? This replaces the current Strategic Themes and Objectives — cascaded scorecards already generated from the old ones won't be updated to match."
-                      : "Regenerate Section 5? This replaces the current Strategic Themes and Objectives."
+                    ? [
+                        "Regenerate Section 5? This replaces the current Strategic Themes and Objectives.",
+                        strategyMap && "The Strategy Map is deleted with them, so you will need to generate it again.",
+                        scorecardCount &&
+                          "Cascaded scorecards already generated from the old ones won't be updated to match.",
+                      ]
+                        .filter(Boolean)
+                        .join(" ")
                     : undefined
                 }
               >
                 {hasSection5 ? "Regenerate Section 5" : "Generate Section 5 (Strategic Themes)"}
-              </ActionButton>
-              <ActionButton
+              </GenerateSectionsButton>
+              <GenerateSectionsButton
                 action={handleGenerateDocumentClosing}
                 pendingLabel="Generating… this can take a minute or two"
                 variant="secondary"
                 confirmMessage={hasClosing ? "Regenerate Sections 6–9? This replaces their current content." : undefined}
               >
                 {hasClosing ? "Regenerate Sections 6–9" : "Generate Sections 6–9"}
-              </ActionButton>
+              </GenerateSectionsButton>
               {hasObjectives && (
                 <ActionButton
                   action={handleGenerateStrategyMap}
@@ -236,8 +248,8 @@ export default async function PlanPage({ params }: { params: Promise<{ id: strin
           <div className="mt-6 rounded-md border border-gray-200 bg-gray-50 p-4">
             <h3 className="text-xs font-semibold uppercase tracking-wide text-navy">Strategy Map</h3>
             <p className="mt-1 text-xs text-gray-500">
-              Cause-and-effect connections between the Corporate Strategic Objectives above, ordered so no
-              connecting line crosses another.
+              Cause-and-effect connections between the Corporate Strategic Objectives above, arranged to avoid
+              crossing lines where possible.
             </p>
             <div className="mt-3">
               <StrategyMapDiagram view={strategyMap} />

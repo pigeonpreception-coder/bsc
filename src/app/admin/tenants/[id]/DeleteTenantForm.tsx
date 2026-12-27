@@ -3,6 +3,7 @@
 import { useState, useTransition } from "react";
 import { useRouter } from "next/navigation";
 import { deleteTenant } from "@/app/admin/actions";
+import { actionErrorMessage } from "@/lib/user-error";
 
 export default function DeleteTenantForm({
   tenantId,
@@ -36,7 +37,7 @@ export default function DeleteTenantForm({
         await deleteTenant(formData);
         router.push("/admin");
       } catch (err) {
-        setError(err instanceof Error ? err.message : "Something went wrong. Please try again.");
+        setError(actionErrorMessage(err));
       }
     });
   };

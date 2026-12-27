@@ -1,5 +1,6 @@
 import { notFound } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
+import { createAdminClient } from "@/lib/supabase/admin";
 import { getEntitlement } from "@/lib/licensing";
 import UserStatusControl from "@/components/UserStatusControl";
 import LicenseStatusForm from "./LicenseStatusForm";
@@ -26,7 +27,12 @@ export default async function TenantDetailPage({
     .eq("tenant_id", id)
     .order("created_at", { ascending: true });
 
-  const hasCompanyAdmin = (users ?? []).some((u) => u.role === "company_admin");
+  // The profile row exists from the moment the invite is sent, so whether the
+  // company really has an admin depends on one of them having confirmed it.
+  const companyAdmins = (users ?? []).filter((u) => u.role === "company_admin");
+  const admin = createAdminClient();
+  const adminLogins = await Promise.all(companyAdmins.map((u) => admin.auth.admin.getUserById(u.id)));
+  const inviteAccepted = adminLogins.some(({ data, error }) => error !== null || Boolean(data.user?.email_confirmed_at));
   const entitlement = await getEntitlement(id);
 
   return (
@@ -87,9 +93,17 @@ export default async function TenantDetailPage({
         </ul>
       </div>
 
-      {!hasCompanyAdmin && (
+      {!inviteAccepted && (
         <div className="rounded-lg border border-gray-200 bg-white p-6">
-          <h2 className="text-sm font-semibold text-navy">Create first Company Admin</h2>
+          <h2 className="text-sm font-semibold text-navy">
+            {companyAdmins.length === 0 ? "Create first Company Admin" : "Send the Company Admin invite again"}
+          </h2>
+          {companyAdmins.length > 0 && (
+            <p className="mt-1 text-sm text-gray-500">
+              {companyAdmins.map((u) => u.email).join(", ")} has not accepted the invite yet. Enter the same email to
+              send it again, or a different one if it was wrong.
+            </p>
+          )}
           <CreateCompanyAdminForm tenantId={tenant.id} />
         </div>
       )}

@@ -1,5 +1,62 @@
-import { describe, it, expect } from "vitest";
-import { isPathOwnedByTenant, isPrivateOrReservedIp } from "./document-extract";
+import { describe, it, expect, vi } from "vitest";
+import JSZip from "jszip";
+import { buildUploadedDocumentContext, isPathOwnedByTenant, isPrivateOrReservedIp } from "./document-extract";
+
+const { downloadMock } = vi.hoisted(() => ({ downloadMock: vi.fn() }));
+vi.mock("@/lib/supabase/admin", () => ({
+  createAdminClient: () => ({ storage: { from: () => ({ download: downloadMock }) } }),
+}));
+
+describe("buildUploadedDocumentContext", () => {
+  const plan = {
+    tenant_id: "tenant-1",
+    company_profile_url: null,
+    strategic_plan_document_url: null,
+    supporting_documents: null,
+    website_url: null,
+  };
+  const supporting = (fileName: string) => ({ url: fileName && `tenant-1/supporting-documents/1700000000-${fileName}`, fileName });
+
+  async function pptx(text: string): Promise<Blob> {
+    const zip = new JSZip();
+    zip.file("ppt/slides/slide1.xml", `<a:t>${text}</a:t>`);
+    return new Blob([await zip.generateAsync({ type: "arraybuffer" })]);
+  }
+
+  it("names every upload it could not use, by its original file name", async () => {
+    const readable = await pptx("Market research findings");
+    downloadMock.mockImplementation(async (path: string) =>
+      path.endsWith("missing.pdf") ? { data: null } : { data: path.endsWith(".pptx") ? readable : new Blob(["x"]) },
+    );
+
+    const { text, unreadFiles } = await buildUploadedDocumentContext({
+      ...plan,
+      company_profile_url: "tenant-1/company-profile/1700000000-Profile.doc",
+      strategic_plan_document_url: "tenant-1/strategic-plan-draft/1700000000-2023-Strategic Plan.ppt",
+      supporting_documents: [supporting("research.pptx"), supporting("missing.pdf")],
+    });
+
+    expect(text).toContain('supporting document "research.pptx":\nMarket research findings');
+    expect(unreadFiles).toEqual(["Profile.doc", "2023-Strategic Plan.ppt", "missing.pdf"]);
+  });
+
+  it("reads the first five supporting documents, not counting empty slots, and names the rest", async () => {
+    const readable = await pptx("Board paper");
+    downloadMock.mockReset().mockResolvedValue({ data: readable });
+
+    const { unreadFiles } = await buildUploadedDocumentContext({
+      ...plan,
+      supporting_documents: ["1.pptx", "", "2.pptx", "3.pptx", "4.pptx", "5.pptx", "6.pptx"].map(supporting),
+    });
+
+    expect(downloadMock).toHaveBeenCalledTimes(5);
+    expect(unreadFiles).toEqual(["6.pptx"]);
+  });
+
+  it("has nothing to report when nothing was uploaded", async () => {
+    expect(await buildUploadedDocumentContext(plan)).toEqual({ text: "", unreadFiles: [] });
+  });
+});
 
 describe("isPathOwnedByTenant", () => {
   it("accepts a path under the tenant's own folder", () => {

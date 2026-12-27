@@ -2,6 +2,7 @@
 
 import { useRef, useState, useTransition } from "react";
 import { createCompanyAdmin } from "@/app/admin/actions";
+import { actionErrorMessage } from "@/lib/user-error";
 
 const inputClass =
   "mt-1 w-full rounded-md border border-gray-300 px-3 py-2 text-sm focus:border-gold focus:outline-none focus:ring-1 focus:ring-gold";
@@ -18,7 +19,7 @@ export default function CreateCompanyAdminForm({ tenantId }: { tenantId: string 
         await createCompanyAdmin(formData);
         formRef.current?.reset();
       } catch (err) {
-        setError(err instanceof Error ? err.message : "Something went wrong. Please try again.");
+        setError(actionErrorMessage(err));
       }
     });
   };

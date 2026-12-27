@@ -2,6 +2,7 @@
 
 import { useState, useTransition } from "react";
 import { exportTenantData } from "./data-export-actions";
+import { actionErrorMessage } from "@/lib/user-error";
 
 export default function ExportDataButton() {
   const [isPending, startTransition] = useTransition();
@@ -14,7 +15,7 @@ export default function ExportDataButton() {
         const { url } = await exportTenantData();
         window.open(url, "_blank", "noopener,noreferrer");
       } catch (err) {
-        setError(err instanceof Error ? err.message : "Something went wrong. Please try again.");
+        setError(actionErrorMessage(err));
       }
     });
   };

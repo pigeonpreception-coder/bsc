@@ -2,6 +2,7 @@
 
 import { useState, useTransition } from "react";
 import { agreeAndSubmitScorecard, submitManagerFirstApproval, submitDivisionHeadFinalApproval, unlockScorecard } from "./workflow-actions";
+import { actionErrorMessage } from "@/lib/user-error";
 
 const STATUS_LABELS: Record<string, string> = {
   owner_editing: "Open for editing",
@@ -56,7 +57,7 @@ export default function WorkflowPanel({
         setUnlocking(false);
         setReason("");
       } catch (err) {
-        setError(err instanceof Error ? err.message : "Something went wrong. Please try again.");
+        setError(actionErrorMessage(err));
       }
     });
   };

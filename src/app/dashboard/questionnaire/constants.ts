@@ -4,6 +4,10 @@ export const IMPORTANCE_STATUS_OPTIONS = ["Critical", "Most Important", "Very Im
 // Used for the Key/Core Products & Services status dropdown
 export const PRODUCT_SERVICE_STATUS_OPTIONS = ["Primary (Key & Core)", "Secondary", "Augmented (Not Primary)"];
 
+// Every file is downloaded and read for each AI generation step, so a large
+// batch would balloon both the prompt and the waiting time.
+export const MAX_SUPPORTING_DOCUMENTS = 5;
+
 export const INDUSTRIES = [
   "Agriculture, Forestry & Fishing",
   "Mining & Quarrying",

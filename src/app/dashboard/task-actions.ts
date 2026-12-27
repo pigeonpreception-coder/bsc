@@ -8,6 +8,7 @@ import { createClient } from "@/lib/supabase/server";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { writeAuditLog } from "@/lib/audit-log";
 import { createNotification } from "@/lib/notifications";
+import { UserError } from "@/lib/user-error";
 
 const TASK_PRIORITIES = ["high", "medium", "low"] as const;
 
@@ -18,7 +19,7 @@ export async function updateTaskStatus(
   notes?: string
 ) {
   const user = await getCurrentUser();
-  if (!user || !user.tenant_id) throw new Error("Not authorized");
+  if (!user || !user.tenant_id) throw new UserError("Not authorized");
 
   const supabase = await createClient();
 
@@ -42,7 +43,7 @@ export async function updateTaskStatus(
 
 export async function markAlertRead(alertId: string) {
   const user = await getCurrentUser();
-  if (!user || !user.tenant_id) throw new Error("Not authorized");
+  if (!user || !user.tenant_id) throw new UserError("Not authorized");
 
   const supabase = createAdminClient();
 
@@ -60,7 +61,7 @@ export async function markAlertRead(alertId: string) {
       .eq("user_id", user.id)
       .maybeSingle();
 
-    if (!myPosition) throw new Error("Not authorized");
+    if (!myPosition) throw new UserError("Not authorized");
     query = query.eq("position_id", myPosition.id);
   }
 
@@ -72,7 +73,7 @@ export async function markAlertRead(alertId: string) {
 
 export async function triggerTaskGeneration() {
   const user = await getCurrentUser();
-  if (!user || !user.tenant_id) throw new Error("Not authorized");
+  if (!user || !user.tenant_id) throw new UserError("Not authorized");
 
   const supabase = createAdminClient();
 
@@ -99,8 +100,8 @@ export async function triggerTaskGeneration() {
 // already draws from (see scorecards/[id]/page.tsx's teamOptions query).
 export async function assignTask(formData: FormData) {
   const user = await getCurrentUser();
-  if (!user || !user.tenant_id) throw new Error("Not authorized");
-  if (!["company_admin", "manager"].includes(user.role)) throw new Error("Not authorized");
+  if (!user || !user.tenant_id) throw new UserError("Not authorized");
+  if (!["company_admin", "manager"].includes(user.role)) throw new UserError("Not authorized");
 
   const assigneeId = String(formData.get("assignee_id") ?? "");
   const title = String(formData.get("task_title") ?? "").trim();
@@ -110,8 +111,8 @@ export async function assignTask(formData: FormData) {
   const priority = String(formData.get("task_priority") ?? "medium");
   const dueDate = String(formData.get("task_date") ?? "");
 
-  if (!assigneeId) throw new Error("Choose who this task is for.");
-  if (!title) throw new Error("A task title is required.");
+  if (!assigneeId) throw new UserError("Choose who this task is for.");
+  if (!title) throw new UserError("A task title is required.");
   if (!TASK_PRIORITIES.includes(priority as (typeof TASK_PRIORITIES)[number])) {
     throw new Error("Invalid priority.");
   }
@@ -126,9 +127,10 @@ export async function assignTask(formData: FormData) {
     .select("id, email, full_name")
     .eq("id", assigneeId)
     .eq("tenant_id", user.tenant_id)
+    .eq("status", "active")
     .in("role", ["manager", "staff"])
     .maybeSingle();
-  if (!assignee) throw new Error("That person isn't a manager or staff member of this organization.");
+  if (!assignee) throw new UserError("That person isn't an active manager or staff member of this organization.");
 
   const taskDate = dueDate || new Date().toISOString().split("T")[0];
 

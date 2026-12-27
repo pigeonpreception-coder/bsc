@@ -10,18 +10,22 @@ export default async function QuestionnairePage() {
 
   const supabase = await createClient();
 
-  const { data: tenant } = await supabase
+  const { data: tenant, error: tenantError } = await supabase
     .from("tenants")
     .select("company_name")
     .eq("id", user.tenant_id)
     .single();
+  if (tenantError) throw tenantError;
 
-  const { data: existingPlan } = await supabase
+  // A failed read must not look like "nothing saved yet": the blank form
+  // would invite the admin to enter everything again.
+  const { data: plans, error: plansError } = await supabase
     .from("strategic_plans")
     .select("*")
     .eq("tenant_id", user.tenant_id)
-    .limit(1)
-    .maybeSingle();
+    .order("created_at", { ascending: false });
+  if (plansError) throw plansError;
+  const existingPlan = plans.find((p) => p.status === "active") ?? plans[0];
 
   if (existingPlan && existingPlan.status === "active") {
     redirect(`/dashboard/plan/${existingPlan.id}`);
@@ -65,7 +69,7 @@ export default async function QuestionnairePage() {
     <BusinessProfileForm
       planId={existingPlan?.id ?? null}
       tenantId={user.tenant_id!}
-      companyName={tenant?.company_name ?? ""}
+      companyName={tenant.company_name}
       initialData={initialData}
       initialLastSavedAt={existingPlan?.last_saved_at ?? null}
     />

@@ -6,6 +6,9 @@ import { CASCADE_TIERS, DEFAULT_OWN_WEIGHT_PERCENT, type CascadeTierKey } from "
 import CascadeWeightsForm from "./CascadeWeightsForm";
 import ExportDataButton from "./ExportDataButton";
 
+// The data export reads the company's whole audit trail in one request.
+export const maxDuration = 300;
+
 export default async function SettingsPage() {
   const user = await getCurrentUser();
   if (!user) redirect("/login");

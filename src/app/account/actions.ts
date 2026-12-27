@@ -6,6 +6,7 @@ import { getCurrentUser } from "@/lib/auth";
 import { createClient } from "@/lib/supabase/server";
 import { writeAuditLog } from "@/lib/audit-log";
 import { checkMfaChallengeRateLimit, recordMfaChallengeAttempt } from "@/lib/rate-limit";
+import { UserError } from "@/lib/user-error";
 import { revokeOtherSessions } from "@/app/auth/reset-password/actions";
 
 // Self-service profile fields only — tenant/role/permissions/reporting
@@ -13,12 +14,12 @@ import { revokeOtherSessions } from "@/app/auth/reset-password/actions";
 // deliberately have no self-edit path here at all.
 export async function updateProfile(formData: FormData): Promise<void> {
   const user = await getCurrentUser();
-  if (!user) throw new Error("Not authorized");
+  if (!user) throw new UserError("Not authorized");
 
   const fullName = String(formData.get("full_name") ?? "").trim();
   const phone = String(formData.get("phone") ?? "").trim();
 
-  if (!fullName) throw new Error("Name is required.");
+  if (!fullName) throw new UserError("Name is required.");
   assertMaxLength(fullName, TEXT_LIMITS.personName, "Name");
   assertMaxLength(phone, TEXT_LIMITS.phone, "Phone number");
 
@@ -42,7 +43,7 @@ export async function updateProfile(formData: FormData): Promise<void> {
 
 export async function updateNotificationPreference(enabled: boolean): Promise<void> {
   const user = await getCurrentUser();
-  if (!user) throw new Error("Not authorized");
+  if (!user) throw new UserError("Not authorized");
 
   const supabase = await createClient();
   const { error } = await supabase
@@ -68,7 +69,7 @@ export async function updateNotificationPreference(enabled: boolean): Promise<vo
 // an explicit action here.
 export async function updateSmsNotificationPreference(enabled: boolean): Promise<void> {
   const user = await getCurrentUser();
-  if (!user) throw new Error("Not authorized");
+  if (!user) throw new UserError("Not authorized");
 
   const supabase = await createClient();
   const { error } = await supabase
@@ -90,7 +91,7 @@ export async function updateSmsNotificationPreference(enabled: boolean): Promise
 
 export async function enrollMfaFactor(): Promise<{ factorId: string; qrCode: string; secret: string }> {
   const user = await getCurrentUser();
-  if (!user) throw new Error("Not authorized");
+  if (!user) throw new UserError("Not authorized");
 
   const supabase = await createClient();
   const { data, error } = await supabase.auth.mfa.enroll({ factorType: "totp" });
@@ -101,19 +102,19 @@ export async function enrollMfaFactor(): Promise<{ factorId: string; qrCode: str
 
 export async function verifyMfaEnrollment(factorId: string, code: string): Promise<void> {
   const user = await getCurrentUser();
-  if (!user) throw new Error("Not authorized");
+  if (!user) throw new UserError("Not authorized");
 
   // Same "guessing a 6-digit TOTP code" risk as the login challenge
   // (src/app/auth/mfa-challenge/actions.ts) — reuses the same rate-limit
   // bucket rather than inventing a separate one for what's the same attack
   // shape against the same user.
   const rateLimit = await checkMfaChallengeRateLimit(user.id, null);
-  if (!rateLimit.allowed) throw new Error(rateLimit.reason);
+  if (!rateLimit.allowed) throw new UserError(rateLimit.reason);
 
   const supabase = await createClient();
   const { error } = await supabase.auth.mfa.challengeAndVerify({ factorId, code });
   await recordMfaChallengeAttempt(user.id, null, !error);
-  if (error) throw error;
+  if (error) throw new UserError("That code didn't work. Please try again.");
 
   // Best-effort, matching revokeOtherSessions' own comment on the
   // password-reset flow it was built for: verifying a new device is
@@ -139,7 +140,7 @@ export async function verifyMfaEnrollment(factorId: string, code: string): Promi
 
 export async function unenrollMfaFactor(factorId: string): Promise<void> {
   const user = await getCurrentUser();
-  if (!user) throw new Error("Not authorized");
+  if (!user) throw new UserError("Not authorized");
 
   const supabase = await createClient();
 
@@ -155,7 +156,7 @@ export async function unenrollMfaFactor(factorId: string): Promise<void> {
     const { data: factors } = await supabase.auth.mfa.listFactors();
     const verifiedTotp = (factors?.all ?? []).filter((f) => f.factor_type === "totp" && f.status === "verified");
     if (verifiedTotp.length <= 1 && verifiedTotp.some((f) => f.id === factorId)) {
-      throw new Error(
+      throw new UserError(
         "Your role requires two-factor authentication. Add another authenticator app before removing this one.",
       );
     }

@@ -5,11 +5,12 @@ import { getCurrentUser } from "@/lib/auth";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { CASCADE_TIERS, parseOwnWeightPercent } from "@/lib/cascade-weights";
 import { writeAuditLog } from "@/lib/audit-log";
+import { UserError } from "@/lib/user-error";
 
 export async function updateCascadeWeights(formData: FormData) {
   const user = await getCurrentUser();
   if (!user || user.role !== "company_admin" || !user.tenant_id) {
-    throw new Error("Not authorized");
+    throw new UserError("Not authorized");
   }
 
   const nextRow: Record<string, unknown> = { tenant_id: user.tenant_id };

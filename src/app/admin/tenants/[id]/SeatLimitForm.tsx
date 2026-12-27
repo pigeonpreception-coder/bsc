@@ -2,6 +2,7 @@
 
 import { useState, useTransition } from "react";
 import { updateTenantSeats } from "@/app/admin/actions";
+import { actionErrorMessage } from "@/lib/user-error";
 
 export default function SeatLimitForm({
   tenantId,
@@ -25,7 +26,7 @@ export default function SeatLimitForm({
       try {
         await updateTenantSeats(tenantId, Number(maxUsers), isUnlimited);
       } catch (err) {
-        setError(err instanceof Error ? err.message : "Something went wrong. Please try again.");
+        setError(actionErrorMessage(err));
       }
     });
   };

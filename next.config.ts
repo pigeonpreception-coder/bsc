@@ -8,6 +8,11 @@ const securityHeaders = [
 ];
 
 const nextConfig: NextConfig = {
+  // The PDF export opens Chromium's files at run time instead of importing
+  // them, so file tracing leaves them out of the deployed function.
+  outputFileTracingIncludes: {
+    "/dashboard/plan/*": ["./node_modules/@sparticuz/chromium/bin/**/*"],
+  },
   async headers() {
     return [
       {

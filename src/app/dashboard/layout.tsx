@@ -24,12 +24,14 @@ export default async function DashboardLayout({ children }: { children: React.Re
   let unreadNotificationCount = 0;
   if (user.tenant_id) {
     const supabase = await createClient();
-    const { data: plan } = await supabase
+    // A tenant can end up with more than one plan: the active one wins, then
+    // the newest.
+    const { data: plans } = await supabase
       .from("strategic_plans")
       .select("id, status")
       .eq("tenant_id", user.tenant_id)
-      .limit(1)
-      .maybeSingle();
+      .order("created_at", { ascending: false });
+    const plan = plans?.find((p) => p.status === "active") ?? plans?.[0];
     planId = plan?.id ?? null;
     hasActivePlan = plan?.status === "active";
 

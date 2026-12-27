@@ -1,7 +1,8 @@
 import { notFound, redirect } from "next/navigation";
 import { getCurrentUser } from "@/lib/auth";
 import { createClient } from "@/lib/supabase/server";
-import { resolveApprovalChainFromPositions, type OrgPositionLite } from "@/lib/approval-hierarchy";
+import { resolveApprovalChain } from "@/lib/approval-hierarchy";
+import { withObjectiveWeights } from "@/lib/objective-weights";
 import ScorecardTable from "./ScorecardTable";
 import WorkflowPanel from "./WorkflowPanel";
 
@@ -14,7 +15,10 @@ export default async function ScorecardDetailPage({ params }: { params: Promise<
   const { data: scorecard } = await supabase.from("scorecards").select("*").eq("id", id).single();
   if (!scorecard) notFound();
 
-  const [{ data: rows }, { data: teamMembers }, { data: customColumns }, { data: cellValues }, { data: positions }] =
+  // The whole BSC shares one owner (scorecards.owner_user_id) and moves
+  // through the review/approval workflow as a unit — the hierarchy chain is
+  // resolved once here, not per row (see src/lib/approval-hierarchy.ts).
+  const [{ data: rows }, { data: teamMembers }, { data: customColumns }, { data: cellValues }, chain] =
     await Promise.all([
       supabase
         .from("scorecard_rows")
@@ -33,21 +37,14 @@ export default async function ScorecardDetailPage({ params }: { params: Promise<
         .eq("is_visible", true)
         .order("column_order", { ascending: true }),
       supabase.from("scorecard_cell_values").select("*").eq("scorecard_id", id),
-      supabase
-        .from("org_positions")
-        .select("id, user_id, reports_to_id, position_type")
-        .eq("tenant_id", scorecard.tenant_id),
+      scorecard.owner_user_id
+        ? resolveApprovalChain(supabase, scorecard.tenant_id, { id, ownerId: scorecard.owner_user_id })
+        : null,
     ]);
 
   const teamOptions = (teamMembers ?? []).map((m) => ({ value: m.id, label: m.full_name || m.email }));
   const canEditAll = user.role === "company_admin";
 
-  // The whole BSC shares one owner (scorecards.owner_user_id) and moves
-  // through the review/approval workflow as a unit — the hierarchy chain is
-  // resolved once here, not per row (see src/lib/approval-hierarchy.ts).
-  const chain = scorecard.owner_user_id
-    ? resolveApprovalChainFromPositions((positions ?? []) as OrgPositionLite[], scorecard.owner_user_id)
-    : null;
   const isOwner = scorecard.owner_user_id === user.id;
   const isFirstApprover = !!chain && !chain.blockedReason && chain.firstApproverId === user.id;
   const isFinalApprover = !!chain && !chain.blockedReason && chain.finalApproverId === user.id;
@@ -87,7 +84,7 @@ export default async function ScorecardDetailPage({ params }: { params: Promise<
       <ScorecardTable
         scorecardId={id}
         tenantId={scorecard.tenant_id}
-        rows={(rows ?? []).map((r) => ({ ...r, canEditActual }))}
+        rows={withObjectiveWeights(rows ?? []).map((r) => ({ ...r, canEditActual }))}
         canEditAll={canEditAll}
         teamOptions={teamOptions}
         customColumns={(customColumns ?? []).map((c) => ({

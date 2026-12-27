@@ -17,12 +17,14 @@ export default async function DashboardHomePage() {
   if (!user) return null;
   const supabase = await createClient();
 
-  const { data: plan } = await supabase
+  // A tenant can end up with more than one plan: the active one wins, then
+  // the newest.
+  const { data: plans } = await supabase
     .from("strategic_plans")
     .select("id, company_name, status")
     .eq("tenant_id", user.tenant_id)
-    .limit(1)
-    .maybeSingle();
+    .order("created_at", { ascending: false });
+  const plan = plans?.find((p) => p.status === "active") ?? plans?.[0];
 
   // ─── No plan yet ────────────────────────────────────────
   if (!plan) {
@@ -59,6 +61,8 @@ export default async function DashboardHomePage() {
     .select("id, name")
     .eq("plan_id", plan.id)
     .eq("scorecard_type", "corporate")
+    .order("created_at", { ascending: false })
+    .limit(1)
     .maybeSingle();
 
   if (!corporateScorecard) {
@@ -121,7 +125,7 @@ export default async function DashboardHomePage() {
     : { data: null };
 
   // ─── Levels below ──────────────────────────────────────
-  type SubordinateScore = { name: string; score: number; positionType: string };
+  type SubordinateScore = { name: string; score: number | null; positionType: string };
   const levelsBelow: SubordinateScore[] = [];
 
   if (userPositionId) {
@@ -145,7 +149,7 @@ export default async function DashboardHomePage() {
       for (const child of childPositions) {
         levelsBelow.push({
           name: child.section_name || child.office_department_name,
-          score: scoreByPosition.get(child.id) ?? 0,
+          score: scoreByPosition.get(child.id) ?? null,
           positionType: child.position_type,
         });
       }
@@ -153,12 +157,15 @@ export default async function DashboardHomePage() {
   }
 
   // ─── Today's tasks ─────────────────────────────────────
+  // Includes unfinished tasks from earlier days: the nightly rollover only
+  // moves them to today for users linked to a position.
   const today = new Date().toISOString().split("T")[0];
   const { data: todaysTasks } = await supabase
     .from("daily_tasks")
     .select("*")
+    .eq("tenant_id", user.tenant_id!)
     .eq("user_id", user.id)
-    .eq("task_date", today)
+    .or(`task_date.eq.${today},and(task_date.lt.${today},status.neq.completed)`)
     .order("task_priority", { ascending: true });
 
   const assignerIds = [...new Set((todaysTasks ?? []).map((t) => t.assigned_by).filter((id): id is string => Boolean(id)))];
@@ -166,6 +173,32 @@ export default async function DashboardHomePage() {
     ? await supabase.from("users").select("id, full_name, email").in("id", assignerIds)
     : { data: [] as { id: string; full_name: string | null; email: string }[] };
   const assignerNameById = new Map((assigners ?? []).map((a) => [a.id, a.full_name || a.email]));
+
+  const tasksPanel = (
+    <div className="rounded-lg border border-gray-200 bg-white p-6">
+      <div className="mb-3 flex items-center justify-between">
+        <h2 className="text-sm font-semibold text-navy">
+          Today&apos;s Tasks ({(todaysTasks ?? []).filter((t) => t.status !== "completed").length} pending)
+        </h2>
+        <span className="text-xs text-gray-400">
+          {(todaysTasks ?? []).filter((t) => t.status === "completed").length} completed
+        </span>
+      </div>
+      <TaskList tasks={(todaysTasks ?? []).map((t) => ({
+        id: t.id,
+        task_title: t.task_title,
+        task_description: t.task_description,
+        task_priority: t.task_priority,
+        status: t.status,
+        linked_objective: t.linked_objective,
+        linked_kpi: t.linked_kpi,
+        rollover_count: t.rollover_count,
+        completed_at: t.completed_at,
+        completion_rating: t.completion_rating,
+        assigned_by_name: t.assigned_by ? assignerNameById.get(t.assigned_by) ?? "Someone" : null,
+      }))} />
+    </div>
+  );
 
   // ─── Alerts ────────────────────────────────────────────
   // Scoped to the caller's own position at the query level (not filtered
@@ -222,30 +255,30 @@ export default async function DashboardHomePage() {
         .order("snapshot_date", { ascending: true })
     : { data: null };
 
-  const trendData = (trendHistory ?? []).map((h) => ({
-    date: h.snapshot_date,
-    completion: Number(h.composite_performance_score ?? 0),
-  }));
+  // Days without a score are left out, not drawn as 0%
+  const trendData = (trendHistory ?? [])
+    .filter((h) => h.composite_performance_score !== null)
+    .map((h) => ({ date: h.snapshot_date, completion: Number(h.composite_performance_score) }));
 
   // ─── Fallback: Corporate-level dashboard for admins with no position ──
   if (!userPositionId && user.role === "company_admin") {
     // Show the old corporate dashboard
     const { data: corporateRows } = await supabase
       .from("scorecard_rows")
-      .select("id, perspective, strategic_objective, kpi, actual, target, lower_is_better, status")
+      .select("id, perspective, strategic_objective, kpi, actual, target, unit, lower_is_better, status")
       .eq("scorecard_id", corporateScorecard.id);
 
     const { data: departmentalScorecards } = await supabase
       .from("scorecards")
-      .select("id, name, department_name, scorecard_rows(actual, target, lower_is_better)")
+      .select("id, name, department_name, scorecard_rows(actual, target, unit, lower_is_better)")
       .eq("plan_id", plan.id)
       .in("scorecard_type", ["departmental", "executive"]);
 
     const rows = corporateRows ?? [];
     const rowProgress = rows
-      .map((r) => computeProgressPercent(r.actual, r.target, r.lower_is_better ?? false))
+      .map((r) => computeProgressPercent(r.actual, r.target, r.lower_is_better ?? false, r.unit))
       .filter((p): p is number => p !== null)
-      .map((p) => Math.min(p, 100));
+      .map((p) => Math.max(0, Math.min(p, 100)));
     const overallCompletion = average(rowProgress);
 
     const perspectivesInUse = [...new Set(rows.map((r) => r.perspective))].sort(
@@ -254,9 +287,9 @@ export default async function DashboardHomePage() {
     const perspectiveBreakdown = perspectivesInUse.map((perspective) => {
       const perspectiveRows = rows.filter((r) => r.perspective === perspective);
       const progress = perspectiveRows
-        .map((r) => computeProgressPercent(r.actual, r.target, r.lower_is_better ?? false))
+        .map((r) => computeProgressPercent(r.actual, r.target, r.lower_is_better ?? false, r.unit))
         .filter((p): p is number => p !== null)
-        .map((p) => Math.min(p, 100));
+        .map((p) => Math.max(0, Math.min(p, 100)));
       return { perspective, completion: average(progress) };
     });
 
@@ -264,12 +297,13 @@ export default async function DashboardHomePage() {
       const deptRows = (sc.scorecard_rows ?? []) as {
         actual: string | null;
         target: string | null;
+        unit: string | null;
         lower_is_better: boolean | null;
       }[];
       const progress = deptRows
-        .map((r) => computeProgressPercent(r.actual, r.target, r.lower_is_better ?? false))
+        .map((r) => computeProgressPercent(r.actual, r.target, r.lower_is_better ?? false, r.unit))
         .filter((p): p is number => p !== null)
-        .map((p) => Math.min(p, 100));
+        .map((p) => Math.max(0, Math.min(p, 100)));
       return { name: sc.department_name ?? sc.name, completion: average(progress) };
     });
 
@@ -294,7 +328,7 @@ export default async function DashboardHomePage() {
               {departmentSummary.map((d) => (
                 <li key={d.name} className="flex items-center justify-between text-sm">
                   <span className="text-gray-700">{d.name}</span>
-                  <span className={`font-medium ${(d.completion ?? 0) >= 90 ? "text-green-600" : (d.completion ?? 0) >= 70 ? "text-amber-600" : "text-red-600"}`}>
+                  <span className={`font-medium ${d.completion === null ? "text-gray-400" : d.completion >= 90 ? "text-green-600" : d.completion >= 70 ? "text-amber-600" : "text-red-600"}`}>
                     {d.completion !== null ? `${d.completion.toFixed(0)}%` : "No data"}
                   </span>
                 </li>
@@ -305,6 +339,8 @@ export default async function DashboardHomePage() {
           )}
         </div>
 
+        {(todaysTasks ?? []).length > 0 && tasksPanel}
+
         {filteredAlerts.length > 0 && <AlertsPanel alerts={filteredAlerts} />}
       </div>
     );
@@ -312,16 +348,21 @@ export default async function DashboardHomePage() {
 
   // ─── Not yet linked to a position ──────────────────────
   // A non-admin whose org position hasn't been assigned yet (via the Team
-  // page) has no data to show — say so, rather than falling through to a
-  // dashboard full of zeroed/empty widgets that looks broken.
+  // page) has no scores to show — say so, rather than falling through to a
+  // dashboard full of zeroed/empty widgets that looks broken. Tasks can
+  // still be assigned to them.
   if (!userPositionId) {
     return (
-      <div>
-        <h1 className="text-xl font-semibold text-navy">Welcome{user.full_name ? `, ${user.full_name}` : ""}</h1>
-        <p className="mt-2 text-sm text-gray-500">
-          You haven&apos;t been linked to a position in the organisation yet, so there&apos;s nothing to show here.
-          Ask your Company Admin to link your account to your role on the Team page.
-        </p>
+      <div className="space-y-6">
+        <div>
+          <h1 className="text-xl font-semibold text-navy">Welcome{user.full_name ? `, ${user.full_name}` : ""}</h1>
+          <p className="mt-2 text-sm text-gray-500">
+            You haven&apos;t been linked to a position in the organisation yet, so there are no scores to show here.
+            Ask your Company Admin to link your account to your role on the Team page.
+          </p>
+        </div>
+
+        {tasksPanel}
       </div>
     );
   }
@@ -394,29 +435,7 @@ export default async function DashboardHomePage() {
       )}
 
       {/* Today's Tasks */}
-      <div className="rounded-lg border border-gray-200 bg-white p-6">
-        <div className="mb-3 flex items-center justify-between">
-          <h2 className="text-sm font-semibold text-navy">
-            Today&apos;s Tasks ({(todaysTasks ?? []).filter((t) => t.status !== "completed").length} pending)
-          </h2>
-          <span className="text-xs text-gray-400">
-            {(todaysTasks ?? []).filter((t) => t.status === "completed").length} completed
-          </span>
-        </div>
-        <TaskList tasks={(todaysTasks ?? []).map((t) => ({
-          id: t.id,
-          task_title: t.task_title,
-          task_description: t.task_description,
-          task_priority: t.task_priority,
-          status: t.status,
-          linked_objective: t.linked_objective,
-          linked_kpi: t.linked_kpi,
-          rollover_count: t.rollover_count,
-          completed_at: t.completed_at,
-          completion_rating: t.completion_rating,
-          assigned_by_name: t.assigned_by ? assignerNameById.get(t.assigned_by) ?? "Someone" : null,
-        }))} />
-      </div>
+      {tasksPanel}
 
       {/* Levels Below */}
       {levelsBelow.length > 0 && (
@@ -424,12 +443,12 @@ export default async function DashboardHomePage() {
           <h2 className="mb-3 text-sm font-semibold text-navy">Levels Below</h2>
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
             {levelsBelow.map((sub) => {
-              const color = sub.score >= 90 ? "border-green-400 bg-green-50" : sub.score >= 70 ? "border-amber-400 bg-amber-50" : "border-red-400 bg-red-50";
-              const textColor = sub.score >= 90 ? "text-green-700" : sub.score >= 70 ? "text-amber-700" : "text-red-700";
+              const color = sub.score === null ? "border-gray-300 bg-gray-50" : sub.score >= 90 ? "border-green-400 bg-green-50" : sub.score >= 70 ? "border-amber-400 bg-amber-50" : "border-red-400 bg-red-50";
+              const textColor = sub.score === null ? "text-gray-400" : sub.score >= 90 ? "text-green-700" : sub.score >= 70 ? "text-amber-700" : "text-red-700";
               return (
                 <div key={sub.name} className={`rounded-lg border-l-4 p-3 ${color}`}>
                   <p className="text-sm font-medium text-gray-700">{sub.name}</p>
-                  <p className={`text-lg font-bold ${textColor}`}>{sub.score.toFixed(0)}%</p>
+                  <p className={`text-lg font-bold ${textColor}`}>{sub.score === null ? "—" : `${sub.score.toFixed(0)}%`}</p>
                   <p className="text-xs text-gray-400 capitalize">{sub.positionType.replace("_", " ")}</p>
                 </div>
               );

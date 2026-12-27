@@ -1,6 +1,7 @@
 "use client";
 
 import { useState, useTransition } from "react";
+import { actionErrorMessage } from "@/lib/user-error";
 
 export type UserStatus = "active" | "suspended" | "deactivated";
 
@@ -45,7 +46,7 @@ export default function UserStatusControl({
         await updateStatus(userId, status);
       } catch (err) {
         setStatus(currentStatus);
-        setError(err instanceof Error ? err.message : "Something went wrong. Please try again.");
+        setError(actionErrorMessage(err));
       }
     });
   };

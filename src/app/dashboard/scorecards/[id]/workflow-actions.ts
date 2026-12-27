@@ -9,7 +9,8 @@ import { createAdminClient } from "@/lib/supabase/admin";
 import { writeAuditLog } from "@/lib/audit-log";
 import { createNotification, type NotificationType } from "@/lib/notifications";
 import { mapWithConcurrency } from "@/lib/concurrency";
-import { resolveApprovalChain, HIERARCHY_NOT_CONFIGURED_MESSAGE } from "@/lib/approval-hierarchy";
+import { resolveApprovalChain, HIERARCHY_NOT_CONFIGURED_MESSAGE, type ApprovalChain } from "@/lib/approval-hierarchy";
+import { UserError } from "@/lib/user-error";
 
 const NOTIFICATION_CONCURRENCY = 5;
 
@@ -70,7 +71,7 @@ async function recordScorecardVersion(
 
 async function loadScorecardContext(scorecardId: string) {
   const user = await getCurrentUser();
-  if (!user) throw new Error("Not authorized");
+  if (!user) throw new UserError("Not authorized");
 
   // Writing to scorecards requires the service-role key (see
   // 0033_lock_down_scorecard_writes.sql — RLS no longer trusts an ordinary
@@ -81,18 +82,80 @@ async function loadScorecardContext(scorecardId: string) {
   // already follows.
   const supabase = createAdminClient();
   const { data: scorecard } = await supabase.from("scorecards").select("*").eq("id", scorecardId).single();
-  if (!scorecard || scorecard.tenant_id !== user.tenant_id) throw new Error("Not authorized");
+  if (!scorecard || scorecard.tenant_id !== user.tenant_id) throw new UserError("Not authorized");
 
   return { user, scorecard, supabase };
+}
+
+function approvalChainOf(supabase: SupabaseClient, scorecard: { id: string; tenant_id: string; owner_user_id: string }) {
+  return resolveApprovalChain(supabase, scorecard.tenant_id, { id: scorecard.id, ownerId: scorecard.owner_user_id });
+}
+
+const INACTIVE_APPROVER_MESSAGE =
+  "Approval cannot proceed because the account of someone who has to approve this BSC is not active. A Company Admin has to reactivate it, or link someone else to that position on the Team page.";
+
+/** Why nobody could approve this scorecard, or null if it can be submitted. */
+async function approvalObstacle(supabase: SupabaseClient, tenantId: string, chain: ApprovalChain): Promise<string | null> {
+  if (chain.blockedReason) return chain.blockedReason;
+  if (!chain.firstApproverId || !chain.finalApproverId) return HIERARCHY_NOT_CONFIGURED_MESSAGE;
+
+  const approverIds = [...new Set([chain.firstApproverId, chain.finalApproverId])];
+  const { data: active, error } = await supabase
+    .from("users")
+    .select("id")
+    .eq("tenant_id", tenantId)
+    .eq("status", "active")
+    .in("id", approverIds);
+  if (error) throw error;
+  return active.length < approverIds.length ? INACTIVE_APPROVER_MESSAGE : null;
+}
+
+/**
+ * Tells the admins, who alone can repair the approval route. Someone who
+ * keeps pressing Submit does not send them the same message (and email)
+ * again: an admin with an unread one for this scorecard is skipped.
+ */
+async function reportApprovalObstacle(
+  supabase: SupabaseClient,
+  scorecard: { id: string; tenant_id: string; name: string },
+  reason: string,
+) {
+  const type: NotificationType = "approval_hierarchy_not_configured";
+  const link = `/dashboard/scorecards/${scorecard.id}`;
+  const [{ data: admins }, { data: unread }] = await Promise.all([
+    supabase
+      .from("users")
+      .select("id")
+      .eq("tenant_id", scorecard.tenant_id)
+      .eq("role", "company_admin")
+      .eq("status", "active"),
+    supabase
+      .from("notifications")
+      .select("user_id")
+      .eq("tenant_id", scorecard.tenant_id)
+      .eq("notification_type", type)
+      .eq("link", link)
+      .eq("is_read", false),
+  ]);
+  const alreadyTold = new Set((unread ?? []).map((n) => n.user_id));
+  await notifyRecipients(
+    supabase,
+    scorecard.tenant_id,
+    (admins ?? []).map((a) => a.id).filter((id) => !alreadyTold.has(id)),
+    type,
+    `${reason} (BSC: "${scorecard.name}")`,
+    link,
+    "BSC approval routing needs attention",
+  );
 }
 
 const PLACEHOLDER_OBJECTIVE = /^New objective( \d+)?$/;
 
 export async function agreeAndSubmitScorecard(scorecardId: string) {
   const { user, scorecard, supabase } = await loadScorecardContext(scorecardId);
-  if (scorecard.owner_user_id !== user.id) throw new Error("Not authorized");
+  if (scorecard.owner_user_id !== user.id) throw new UserError("Not authorized");
   if (scorecard.workflow_status !== "owner_editing") {
-    throw new Error("This BSC isn't open for review right now.");
+    throw new UserError("This BSC isn't open for review right now.");
   }
 
   // "No incomplete BSC should be finalized" — a minimal completeness gate,
@@ -102,9 +165,18 @@ export async function agreeAndSubmitScorecard(scorecardId: string) {
     .from("scorecard_rows")
     .select("strategic_objective, kpi")
     .eq("scorecard_id", scorecardId);
-  if (!rows || rows.length === 0) throw new Error("Add at least one KPI before submitting.");
+  if (!rows || rows.length === 0) throw new UserError("Add at least one KPI before submitting.");
   if (rows.some((r) => PLACEHOLDER_OBJECTIVE.test(r.strategic_objective ?? "") || r.kpi === "New KPI")) {
-    throw new Error("Finish filling out every row before submitting — some still have placeholder text.");
+    throw new UserError("Finish filling out every row before submitting — some still have placeholder text.");
+  }
+
+  // Checked before anything is saved: a submitted BSC with no approver could
+  // not be approved, returned or unlocked by anyone.
+  const chain = await approvalChainOf(supabase, scorecard);
+  const obstacle = await approvalObstacle(supabase, scorecard.tenant_id, chain);
+  if (obstacle) {
+    await reportApprovalObstacle(supabase, scorecard, obstacle);
+    throw new UserError(obstacle);
   }
 
   const nextMinor = scorecard.version_minor + 1;
@@ -130,38 +202,21 @@ export async function agreeAndSubmitScorecard(scorecardId: string) {
     resource_type: "scorecard",
     resource_id: scorecardId,
     old_value: { workflow_status: scorecard.workflow_status },
-    new_value: { workflow_status: "pending_manager_review" },
+    // One person giving both approvals is allowed, but has to be on record
+    new_value: { workflow_status: "pending_manager_review", ...(chain.sameApprover ? { same_approver: true } : {}) },
   });
 
   await recordScorecardVersion(supabase, scorecard, scorecard.version_major, nextMinor, "pending_manager_review", "agreed", user.id);
 
-  const chain = await resolveApprovalChain(supabase, scorecard.tenant_id, scorecard.owner_user_id);
-  if (!chain.blockedReason && chain.firstApproverId) {
-    await notifyRecipients(
-      supabase,
-      scorecard.tenant_id,
-      [chain.firstApproverId],
-      "bsc_pending_manager_review",
-      `${user.full_name || user.email} submitted their Balanced Scorecard "${scorecard.name}" for your review.`,
-      "/dashboard/approvals",
-      "A BSC needs your first-level review",
-    );
-  } else {
-    const { data: admins } = await supabase
-      .from("users")
-      .select("id")
-      .eq("tenant_id", scorecard.tenant_id)
-      .eq("role", "company_admin");
-    await notifyRecipients(
-      supabase,
-      scorecard.tenant_id,
-      (admins ?? []).map((a) => a.id),
-      "approval_hierarchy_not_configured",
-      `${HIERARCHY_NOT_CONFIGURED_MESSAGE} (BSC: "${scorecard.name}")`,
-      `/dashboard/scorecards/${scorecardId}`,
-      "BSC approval routing needs attention",
-    );
-  }
+  await notifyRecipients(
+    supabase,
+    scorecard.tenant_id,
+    [chain.firstApproverId],
+    "bsc_pending_manager_review",
+    `${user.full_name || user.email} submitted their Balanced Scorecard "${scorecard.name}" for your review.`,
+    "/dashboard/approvals",
+    "A BSC needs your first-level review",
+  );
 
   revalidatePath(`/dashboard/scorecards/${scorecardId}`);
   revalidatePath("/dashboard/approvals");
@@ -170,16 +225,16 @@ export async function agreeAndSubmitScorecard(scorecardId: string) {
 export async function submitManagerFirstApproval(scorecardId: string, decision: "approved" | "rejected", comments?: string) {
   const { user, scorecard, supabase } = await loadScorecardContext(scorecardId);
   if (scorecard.workflow_status !== "pending_manager_review") return;
-  if (!scorecard.owner_user_id) throw new Error("Not authorized");
-  if (scorecard.owner_user_id === user.id) throw new Error("You can't approve your own BSC.");
+  if (!scorecard.owner_user_id) throw new UserError("Not authorized");
+  if (scorecard.owner_user_id === user.id) throw new UserError("You can't approve your own BSC.");
 
-  const chain = await resolveApprovalChain(supabase, scorecard.tenant_id, scorecard.owner_user_id);
-  if (chain.blockedReason || chain.firstApproverId !== user.id) throw new Error("Not authorized");
+  const chain = await approvalChainOf(supabase, scorecard);
+  if (chain.blockedReason || chain.firstApproverId !== user.id) throw new UserError("Not authorized");
 
   const trimmedComments = (comments ?? "").trim();
   assertMaxLength(trimmedComments, TEXT_LIMITS.longText, "Comments");
   if (decision === "rejected" && !trimmedComments) {
-    throw new Error("A reason is required when returning a BSC for correction.");
+    throw new UserError("A reason is required when returning a BSC for correction.");
   }
 
   const nextMinor = scorecard.version_minor + 1;
@@ -254,16 +309,16 @@ export async function submitManagerFirstApproval(scorecardId: string, decision: 
 export async function submitDivisionHeadFinalApproval(scorecardId: string, decision: "approved" | "rejected", comments?: string) {
   const { user, scorecard, supabase } = await loadScorecardContext(scorecardId);
   if (scorecard.workflow_status !== "pending_final_review") return;
-  if (!scorecard.owner_user_id) throw new Error("Not authorized");
-  if (scorecard.owner_user_id === user.id) throw new Error("You can't approve your own BSC.");
+  if (!scorecard.owner_user_id) throw new UserError("Not authorized");
+  if (scorecard.owner_user_id === user.id) throw new UserError("You can't approve your own BSC.");
 
-  const chain = await resolveApprovalChain(supabase, scorecard.tenant_id, scorecard.owner_user_id);
-  if (chain.blockedReason || chain.finalApproverId !== user.id) throw new Error("Not authorized");
+  const chain = await approvalChainOf(supabase, scorecard);
+  if (chain.blockedReason || chain.finalApproverId !== user.id) throw new UserError("Not authorized");
 
   const trimmedComments = (comments ?? "").trim();
   assertMaxLength(trimmedComments, TEXT_LIMITS.longText, "Comments");
   if (decision === "rejected" && !trimmedComments) {
-    throw new Error("A reason is required when returning a BSC for correction.");
+    throw new UserError("A reason is required when returning a BSC for correction.");
   }
 
   const nextMinor = scorecard.version_minor + 1;
@@ -344,12 +399,12 @@ export async function submitDivisionHeadFinalApproval(scorecardId: string, decis
 // approves anything itself.
 export async function unlockScorecard(scorecardId: string, reason: string) {
   const { user, scorecard, supabase } = await loadScorecardContext(scorecardId);
-  if (user.role !== "company_admin") throw new Error("Not authorized");
-  if (scorecard.workflow_status !== "locked") throw new Error("Only a locked BSC can be unlocked.");
+  if (user.role !== "company_admin") throw new UserError("Not authorized");
+  if (scorecard.workflow_status !== "locked") throw new UserError("Only a locked BSC can be unlocked.");
 
   const trimmedReason = reason.trim();
   assertMaxLength(trimmedReason, TEXT_LIMITS.longText, "Reason");
-  if (!trimmedReason) throw new Error("A reason is required to unlock a BSC.");
+  if (!trimmedReason) throw new UserError("A reason is required to unlock a BSC.");
 
   const nextMajor = scorecard.version_major + 1;
   const now = new Date().toISOString();

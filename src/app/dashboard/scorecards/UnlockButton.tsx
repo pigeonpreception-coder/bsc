@@ -2,6 +2,7 @@
 
 import { useState, useTransition } from "react";
 import { unlockScorecard } from "./[id]/workflow-actions";
+import { actionErrorMessage } from "@/lib/user-error";
 
 export default function UnlockButton({ scorecardId }: { scorecardId: string }) {
   const [open, setOpen] = useState(false);
@@ -39,7 +40,7 @@ export default function UnlockButton({ scorecardId }: { scorecardId: string }) {
                 setOpen(false);
                 setReason("");
               } catch (err) {
-                setError(err instanceof Error ? err.message : "Something went wrong. Please try again.");
+                setError(actionErrorMessage(err));
               }
             })
           }

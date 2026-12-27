@@ -1,5 +1,7 @@
 import "server-only";
 import { SupabaseClient } from "@supabase/supabase-js";
+import { fetchAll } from "./fetch-all";
+import { groupByObjective } from "./objective-weights";
 import { computeAutoStatus, computeProgressPercent, perspectiveBucket } from "./scorecard";
 
 // ─── Types ───────────────────────────────────────────────────
@@ -30,8 +32,11 @@ type ScorecardRow = {
   id: string;
   scorecard_id: string;
   perspective: string;
+  strategic_objective: string;
+  sort_order: number;
   actual: string | null;
   target: string | null;
+  unit: string | null;
   objective_weight: number | null;
   perspective_weight: number | null;
   lower_is_better: boolean | null;
@@ -53,18 +58,29 @@ type PositionScorecard = {
 
 // ─── Performance Score Calculation ───────────────────────────
 
-function computeKpiScore(actual: string | null, target: string | null, lowerIsBetter: boolean): number | null {
-  const pct = computeProgressPercent(actual, target, lowerIsBetter);
+function computeKpiScore(
+  actual: string | null,
+  target: string | null,
+  lowerIsBetter: boolean,
+  unit: string | null,
+): number | null {
+  const pct = computeProgressPercent(actual, target, lowerIsBetter, unit);
   if (pct === null) return null;
-  return Math.min(pct, 100);
+  return Math.max(0, Math.min(pct, 100));
 }
 
-export function weightedAverage(scores: { score: number; weight: number }[]): number {
+/** Null when there is nothing to average: no result is not the same as 0%. */
+export function weightedAverage(scores: { score: number; weight: number }[]): number | null {
   const totalWeight = scores.reduce((sum, s) => sum + s.weight, 0);
-  if (totalWeight === 0) return 0;
+  if (totalWeight === 0) return null;
   return scores.reduce((sum, s) => sum + s.score * s.weight, 0) / totalWeight;
 }
 
+function average(values: number[]): number | null {
+  return weightedAverage(values.map((score) => ({ score, weight: 1 })));
+}
+
+/** The scores are null where nothing has been measured yet. */
 export function computeScorecardScore(rows: ScorecardRow[]) {
   let onTrack = 0, atRisk = 0, offTrack = 0;
 
@@ -81,42 +97,43 @@ export function computeScorecardScore(rows: ScorecardRow[]) {
     learning_growth: [],
   };
 
-  for (const row of rows) {
-    const lowerIsBetter = row.lower_is_better ?? false;
-    const score = computeKpiScore(row.actual, row.target, lowerIsBetter);
-    if (score === null) continue;
-    const w = row.objective_weight ?? 1;
-    const bucket = perspectiveBucket(row.perspective);
-    if (bucket) {
-      bucketScores[bucket].push({ score, weight: w });
-      if (row.perspective_weight !== null && row.perspective_weight !== undefined) {
+  for (const objective of groupByObjective(rows)) {
+    const bucket = perspectiveBucket(objective.perspective);
+    const kpiScores: number[] = [];
+    for (const row of objective.rows) {
+      if (bucket && row.perspective_weight !== null && row.perspective_weight !== undefined) {
         bucketPerspectiveWeights[bucket].push(row.perspective_weight);
       }
-    }
+      const lowerIsBetter = row.lower_is_better ?? false;
+      const score = computeKpiScore(row.actual, row.target, lowerIsBetter, row.unit);
+      if (score === null) continue;
+      kpiScores.push(score);
 
-    const status = computeAutoStatus(row.actual, row.target, lowerIsBetter);
-    if (status === "on_track") onTrack++;
-    else if (status === "at_risk") atRisk++;
-    else if (status === "off_track") offTrack++;
+      const status = computeAutoStatus(row.actual, row.target, lowerIsBetter, row.unit);
+      if (status === "on_track") onTrack++;
+      else if (status === "at_risk") atRisk++;
+      else if (status === "off_track") offTrack++;
+    }
+    const score = average(kpiScores);
+    if (bucket && score !== null) bucketScores[bucket].push({ score, weight: objective.weight ?? 1 });
   }
 
-  // Composite "own" score is a two-level weighted average: each perspective's
-  // score (already objective_weight-weighted within the perspective) is then
-  // weighted by that perspective's own perspective_weight. Falls back to an
-  // equal 25% split for any perspective where nobody set a weight.
+  // The "own" score is an average on three levels: an objective's score is the
+  // plain average of its measured KPIs, a perspective's is the average of its
+  // objectives by objective_weight, and the total is the average of the
+  // perspectives by perspective_weight (25% where nobody set one). Whatever
+  // has not been measured is left out at each level.
   const bucketKeys = ["financial", "customer", "internal_process", "learning_growth"] as const;
   const perspectiveWeightedScores = bucketKeys
     .map((bucket) => {
-      const scores = bucketScores[bucket];
-      if (scores.length === 0) return null;
-      const weights = bucketPerspectiveWeights[bucket];
-      const weight = weights.length > 0 ? weights.reduce((a, b) => a + b, 0) / weights.length : 25;
-      return { score: weightedAverage(scores), weight };
+      const score = weightedAverage(bucketScores[bucket]);
+      if (score === null) return null;
+      return { score, weight: average(bucketPerspectiveWeights[bucket]) ?? 25 };
     })
     .filter((b): b is { score: number; weight: number } => b !== null);
 
   return {
-    ownScore: perspectiveWeightedScores.length > 0 ? weightedAverage(perspectiveWeightedScores) : 0,
+    ownScore: weightedAverage(perspectiveWeightedScores),
     financialScore: weightedAverage(bucketScores.financial),
     customerScore: weightedAverage(bucketScores.customer),
     internalProcessScore: weightedAverage(bucketScores.internal_process),
@@ -133,16 +150,21 @@ export function computeScorecardScore(rows: ScorecardRow[]) {
  * for a leaf, or an own/subordinate-weighted blend (weight chosen by
  * position_type) once it has children. Extracted as a pure function so the
  * weighting rule can be unit-tested without a live org hierarchy in the DB.
+ *
+ * Null stands for "nothing measured yet". Such positions are left out: they
+ * don't pull their manager's score down, a manager whose team has no results
+ * counts on their own, and one without own results takes the team's average.
  */
 export function computeCompositeScore(
   positionType: string,
-  ownScore: number,
-  childComposites: number[],
+  ownScore: number | null,
+  childComposites: (number | null)[],
   weights: CascadeWeights,
-): number {
-  if (childComposites.length === 0) return ownScore;
+): number | null {
+  const avgChild = average(childComposites.filter((c): c is number => c !== null));
+  if (avgChild === null) return ownScore;
+  if (ownScore === null) return avgChild;
 
-  const avgChild = childComposites.reduce((a, b) => a + b, 0) / childComposites.length;
   let ownWeight: number, subWeight: number;
 
   switch (positionType) {
@@ -195,38 +217,63 @@ export function computePositionDepth(posId: string, positionMap: Map<string, { r
 
 // ─── Main Calculation Function ───────────────────────────────
 
+// The ids travel in the request URL, which has a length limit.
+const DELETE_BATCH_SIZE = 100;
+
 export async function calculatePerformanceScores(
   supabase: SupabaseClient,
   tenantId: string
 ) {
+  // Every read below throws on failure: a failed read taken for "no rows"
+  // would wipe real scores.
+
   // Load cascade weights
-  const { data: weightsRow } = await supabase
+  const { data: weightsRow, error: weightsError } = await supabase
     .from("cascade_weights")
     .select("*")
     .eq("tenant_id", tenantId)
     .maybeSingle();
+  if (weightsError) throw weightsError;
   const weights: CascadeWeights = weightsRow ?? DEFAULT_WEIGHTS;
 
+  // Load the current scores. Read before the positions, so a position added
+  // meanwhile and scored by a simultaneous run is not taken for a removed one.
+  const existingScores = await fetchAll<{ id: string; position_id: string | null }>((from, to) =>
+    supabase
+      .from("performance_scores")
+      .select("id, position_id")
+      .eq("tenant_id", tenantId)
+      .order("id")
+      .range(from, to),
+  );
+
   // Load org positions
-  const { data: positions } = await supabase
-    .from("org_positions")
-    .select("id, position_type, office_department_name, reports_to_id")
-    .eq("tenant_id", tenantId);
+  const positions = await fetchAll<OrgPosition>((from, to) =>
+    supabase
+      .from("org_positions")
+      .select("id, position_type, office_department_name, reports_to_id")
+      .eq("tenant_id", tenantId)
+      .order("id")
+      .range(from, to),
+  );
 
-  if (!positions || positions.length === 0) return;
+  if (positions.length === 0) return;
 
-  // Load position → scorecard links
-  const { data: positionScorecards } = await supabase
-    .from("position_scorecards")
-    .select("position_id, scorecard_id, scorecard_scope")
-    .eq("tenant_id", tenantId);
-
-  if (!positionScorecards) return;
+  // Load position → scorecard links, oldest first so the newest one wins below
+  const positionScorecards = await fetchAll<PositionScorecard>((from, to) =>
+    supabase
+      .from("position_scorecards")
+      .select("position_id, scorecard_id, scorecard_scope")
+      .eq("tenant_id", tenantId)
+      .order("created_at")
+      .order("id")
+      .range(from, to),
+  );
 
   // Build lookup maps
   const childrenOf = new Map<string, OrgPosition[]>();
   const positionMap = new Map<string, OrgPosition>();
-  for (const p of positions as OrgPosition[]) {
+  for (const p of positions) {
     positionMap.set(p.id, p);
     if (p.reports_to_id) {
       const list = childrenOf.get(p.reports_to_id) ?? [];
@@ -238,19 +285,23 @@ export async function calculatePerformanceScores(
   // Map position → office/dept scorecard and individual scorecard
   const officeScorecardOf = new Map<string, string>();
   const individualScorecardOf = new Map<string, string>();
-  for (const ps of positionScorecards as PositionScorecard[]) {
+  for (const ps of positionScorecards) {
     if (ps.scorecard_scope === "office_department") officeScorecardOf.set(ps.position_id, ps.scorecard_id);
     else individualScorecardOf.set(ps.position_id, ps.scorecard_id);
   }
 
-  // Load all scorecard rows for this tenant at once
-  const { data: allRows } = await supabase
-    .from("scorecard_rows")
-    .select("id, scorecard_id, perspective, actual, target, objective_weight, perspective_weight, lower_is_better, status")
-    .eq("tenant_id", tenantId);
+  // Load all scorecard rows for this tenant
+  const allRows = await fetchAll<ScorecardRow>((from, to) =>
+    supabase
+      .from("scorecard_rows")
+      .select("id, scorecard_id, perspective, strategic_objective, sort_order, actual, target, unit, objective_weight, perspective_weight, lower_is_better, status")
+      .eq("tenant_id", tenantId)
+      .order("id")
+      .range(from, to),
+  );
 
   const rowsByScorecardId = new Map<string, ScorecardRow[]>();
-  for (const r of (allRows ?? []) as ScorecardRow[]) {
+  for (const r of allRows) {
     const list = rowsByScorecardId.get(r.scorecard_id) ?? [];
     list.push(r);
     rowsByScorecardId.set(r.scorecard_id, list);
@@ -258,45 +309,34 @@ export async function calculatePerformanceScores(
 
   // Compute own scores for every position
   const ownScores = new Map<string, ReturnType<typeof computeScorecardScore>>();
-  const ownScoreValues = new Map<string, number>();
 
-  for (const pos of positions as OrgPosition[]) {
+  for (const pos of positions) {
     if (pos.position_type === "board") continue;
     // Use the individual scorecard for own score if available, else office/dept
     const scId = individualScorecardOf.get(pos.id) ?? officeScorecardOf.get(pos.id);
     if (!scId) continue;
     const rows = rowsByScorecardId.get(scId) ?? [];
-    const score = computeScorecardScore(rows);
-    ownScores.set(pos.id, score);
-    ownScoreValues.set(pos.id, score.ownScore);
+    ownScores.set(pos.id, computeScorecardScore(rows));
   }
 
   // Compute composite scores bottom-up — sort positions by depth (deepest first)
-  const sortedPositions = (positions as OrgPosition[])
+  const sortedPositions = positions
     .filter((p) => p.position_type !== "board")
     .sort((a, b) => computePositionDepth(b.id, positionMap) - computePositionDepth(a.id, positionMap));
 
-  const compositeScores = new Map<string, number>();
+  const compositeScores = new Map<string, number | null>();
 
   for (const pos of sortedPositions) {
-    const ownScore = ownScoreValues.get(pos.id) ?? 0;
-    const children = childrenOf.get(pos.id) ?? [];
-    const childComposites = children
-      .map((c) => compositeScores.get(c.id))
-      .filter((v): v is number => v !== undefined);
+    const ownScore = ownScores.get(pos.id)?.ownScore ?? null;
+    const childComposites = (childrenOf.get(pos.id) ?? []).map((c) => compositeScores.get(c.id) ?? null);
 
     compositeScores.set(pos.id, computeCompositeScore(pos.position_type, ownScore, childComposites, weights));
   }
 
-  // Upsert performance_scores
-  // Delete existing scores for this tenant, then insert fresh. Checked: a
-  // silently failed delete followed by a successful insert would leave
-  // duplicate rows per position, breaking every .maybeSingle() lookup
-  // against this table (e.g. the dashboard's own-score query) from then on.
-  const { error: deleteError } = await supabase.from("performance_scores").delete().eq("tenant_id", tenantId);
-  if (deleteError) throw deleteError;
-
-  const scoresToInsert = sortedPositions.map((pos) => {
+  // One row per position (unique index, migration 0045), replaced in place:
+  // a failed write leaves the previous scores standing, and two simultaneous
+  // runs cannot leave a position with two rows.
+  const scoresToSave = sortedPositions.map((pos) => {
     const own = ownScores.get(pos.id);
     const scId = officeScorecardOf.get(pos.id) ?? individualScorecardOf.get(pos.id);
     return {
@@ -304,12 +344,13 @@ export async function calculatePerformanceScores(
       scorecard_id: scId ?? null,
       position_id: pos.id,
       position_type: pos.position_type,
-      own_performance_score: own?.ownScore ?? 0,
-      composite_performance_score: compositeScores.get(pos.id) ?? 0,
-      financial_score: own?.financialScore ?? 0,
-      customer_score: own?.customerScore ?? 0,
-      internal_process_score: own?.internalProcessScore ?? 0,
-      learning_growth_score: own?.learningGrowthScore ?? 0,
+      // Null, shown as a dash, where nothing has been measured
+      own_performance_score: own?.ownScore ?? null,
+      composite_performance_score: compositeScores.get(pos.id) ?? null,
+      financial_score: own?.financialScore ?? null,
+      customer_score: own?.customerScore ?? null,
+      internal_process_score: own?.internalProcessScore ?? null,
+      learning_growth_score: own?.learningGrowthScore ?? null,
       kpis_on_track: own?.onTrack ?? 0,
       kpis_at_risk: own?.atRisk ?? 0,
       kpis_off_track: own?.offTrack ?? 0,
@@ -319,12 +360,26 @@ export async function calculatePerformanceScores(
     };
   });
 
-  if (scoresToInsert.length > 0) {
-    const { error } = await supabase.from("performance_scores").insert(scoresToInsert);
+  if (scoresToSave.length > 0) {
+    const { error } = await supabase.from("performance_scores").upsert(scoresToSave, { onConflict: "position_id" });
     if (error) throw error;
   }
 
-  return { positionsProcessed: scoresToInsert.length };
+  // Remove scores of positions that are gone or no longer scored
+  const scoredPositionIds = new Set(sortedPositions.map((p) => p.id));
+  const staleIds = existingScores
+    .filter((s) => !s.position_id || !scoredPositionIds.has(s.position_id))
+    .map((s) => s.id);
+  for (let i = 0; i < staleIds.length; i += DELETE_BATCH_SIZE) {
+    const { error } = await supabase
+      .from("performance_scores")
+      .delete()
+      .eq("tenant_id", tenantId)
+      .in("id", staleIds.slice(i, i + DELETE_BATCH_SIZE));
+    if (error) throw error;
+  }
+
+  return { positionsProcessed: scoresToSave.length };
 }
 
 // ─── Save Daily Snapshot ─────────────────────────────────────
@@ -333,20 +388,25 @@ export async function saveDailySnapshot(supabase: SupabaseClient, tenantId: stri
   const today = new Date().toISOString().split("T")[0];
 
   // Check if already snapshotted today
-  const { count } = await supabase
+  const { count, error: countError } = await supabase
     .from("performance_history")
     .select("id", { count: "exact", head: true })
     .eq("tenant_id", tenantId)
     .eq("snapshot_date", today);
+  if (countError) throw countError;
 
   if (count && count > 0) return; // Already done
 
-  const { data: scores } = await supabase
-    .from("performance_scores")
-    .select("scorecard_id, position_id, composite_performance_score, own_performance_score")
-    .eq("tenant_id", tenantId);
+  const scores = await fetchAll((from, to) =>
+    supabase
+      .from("performance_scores")
+      .select("scorecard_id, position_id, composite_performance_score, own_performance_score")
+      .eq("tenant_id", tenantId)
+      .order("id")
+      .range(from, to),
+  );
 
-  if (!scores || scores.length === 0) return;
+  if (scores.length === 0) return;
 
   const historyRows = scores.map((s) => ({
     tenant_id: tenantId,
@@ -364,22 +424,35 @@ export async function saveDailySnapshot(supabase: SupabaseClient, tenantId: stri
 // ─── Generate Alerts ─────────────────────────────────────────
 
 export async function generatePerformanceAlerts(supabase: SupabaseClient, tenantId: string) {
-  const { data: rows } = await supabase
-    .from("scorecard_rows")
-    .select("id, tenant_id, kpi, actual, target, status, scorecard_id")
-    .eq("tenant_id", tenantId)
-    .in("status", ["at_risk", "off_track"]);
+  const allRows = await fetchAll((from, to) =>
+    supabase
+      .from("scorecard_rows")
+      .select("id, kpi, actual, target, unit, lower_is_better, scorecard_id")
+      .eq("tenant_id", tenantId)
+      .order("id")
+      .range(from, to),
+  );
 
-  if (!rows || rows.length === 0) return;
+  // The stored status is only refreshed when a row is edited, so work it out
+  // from the figures, as the scores do.
+  const rows = allRows
+    .map((r) => ({ ...r, status: computeAutoStatus(r.actual, r.target, r.lower_is_better ?? false, r.unit) }))
+    .filter((r) => r.status === "at_risk" || r.status === "off_track");
+
+  if (rows.length === 0) return;
 
   // Find position for each scorecard
-  const { data: posLinks } = await supabase
-    .from("position_scorecards")
-    .select("position_id, scorecard_id")
-    .eq("tenant_id", tenantId);
+  const posLinks = await fetchAll((from, to) =>
+    supabase
+      .from("position_scorecards")
+      .select("position_id, scorecard_id")
+      .eq("tenant_id", tenantId)
+      .order("id")
+      .range(from, to),
+  );
 
   const scorecardToPosition = new Map<string, string>();
-  for (const pl of posLinks ?? []) scorecardToPosition.set(pl.scorecard_id, pl.position_id);
+  for (const pl of posLinks) scorecardToPosition.set(pl.scorecard_id, pl.position_id);
 
   const alerts = rows.map((r) => ({
     tenant_id: tenantId,
@@ -390,21 +463,21 @@ export async function generatePerformanceAlerts(supabase: SupabaseClient, tenant
     is_read: false,
   }));
 
-  // One dedup query covering every candidate row instead of a SELECT COUNT
-  // per row, then one bulk insert instead of one INSERT per row — this used
-  // to be up to 2 round trips per at-risk/off-track KPI, sequentially,
-  // inside the nightly cron job.
-  const { data: existingAlerts } = await supabase
-    .from("performance_alerts")
-    .select("scorecard_row_id, alert_type")
-    .eq("tenant_id", tenantId)
-    .eq("is_read", false)
-    .in(
-      "scorecard_row_id",
-      rows.map((r) => r.id),
-    );
+  // The tenant's unread KPI alerts are read as a whole instead of with a
+  // SELECT COUNT per row, or a filter naming every row id, which would
+  // outgrow the request URL. Then one bulk insert instead of one per row.
+  const existingAlerts = await fetchAll((from, to) =>
+    supabase
+      .from("performance_alerts")
+      .select("scorecard_row_id, alert_type")
+      .eq("tenant_id", tenantId)
+      .eq("is_read", false)
+      .in("alert_type", ["kpi_off_track", "kpi_at_risk"])
+      .order("id")
+      .range(from, to),
+  );
 
-  const existingKeys = new Set((existingAlerts ?? []).map((a) => `${a.scorecard_row_id}:${a.alert_type}`));
+  const existingKeys = new Set(existingAlerts.map((a) => `${a.scorecard_row_id}:${a.alert_type}`));
   const newAlerts = alerts.filter((a) => !existingKeys.has(`${a.scorecard_row_id}:${a.alert_type}`));
 
   if (newAlerts.length > 0) {

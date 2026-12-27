@@ -3,6 +3,7 @@ import { createAnthropicClient, CLAUDE_MODEL, friendlyAnthropicError } from "@/l
 import { createAdminClient } from "@/lib/supabase/admin";
 import { perspectiveMapLevel } from "@/lib/scorecard";
 import { deriveConnectionType, dedupeConnections, type MapConnection } from "@/lib/strategy-map-layout";
+import { UserError } from "@/lib/user-error";
 
 const MIN_EDGES_PER_OBJECTIVE = 1;
 const MAX_EDGES_PER_OBJECTIVE = 3;
@@ -34,6 +35,7 @@ type GeneratedConnection = { from_objective_number: number; to_objective_number:
 export type StrategyMapObjective = { id: string; level: number };
 export type StrategyMapResult = { objectives: StrategyMapObjective[]; connections: MapConnection[] };
 
+// Saves nothing: the caller lays the connections out first, then stores them.
 // tenantId is asserted internally rather than trusted from the caller — see
 // generateCorporateObjectives in strategic-theme-generation.ts for why.
 export async function generateStrategyMapConnections(planId: string, tenantId: string): Promise<StrategyMapResult> {
@@ -53,7 +55,7 @@ export async function generateStrategyMapConnections(planId: string, tenantId: s
     .eq("plan_id", planId);
   if (objectivesError) throw objectivesError;
   if (!objectiveRows || objectiveRows.length < 2) {
-    throw new Error("Generate the plan's Corporate Strategic Objectives (Section 5) before generating a strategy map.");
+    throw new UserError("Generate the plan's Corporate Strategic Objectives (Section 5) before generating a strategy map.");
   }
 
   const objectives: (StrategyMapObjective & { text: string })[] = objectiveRows.map((o) => {
@@ -111,14 +113,14 @@ Call the submit_strategy_map_connections tool with your answer, referencing obje
     const from = objectives[raw.from_objective_number - 1];
     const to = objectives[raw.to_objective_number - 1];
     if (!from || !to) {
-      throw new Error(
+      throw new UserError(
         `AI referenced an objective number outside 1-${objectives.length} — please try regenerating.`,
       );
     }
     if (from.id === to.id) continue; // self-loop — drop silently, not a hard error
     const type = deriveConnectionType(from.level, to.level);
     if (type === null) {
-      throw new Error(
+      throw new UserError(
         `AI proposed a connection from a level-${from.level} objective to a level-${to.level} objective, which skips or reverses a level — please try regenerating.`,
       );
     }
@@ -135,30 +137,13 @@ Call the submit_strategy_map_connections tool with your answer, referencing obje
     const count = outgoingCount.get(o.id) ?? 0;
     const isTerminal = o.level === 3;
     if (!isTerminal && (count < MIN_EDGES_PER_OBJECTIVE || count > MAX_EDGES_PER_OBJECTIVE)) {
-      throw new Error(
+      throw new UserError(
         `AI gave "${o.text}" ${count} outgoing connection(s) — must be between ${MIN_EDGES_PER_OBJECTIVE} and ${MAX_EDGES_PER_OBJECTIVE}. Please try regenerating.`,
       );
     }
     if (isTerminal && count > MAX_EDGES_PER_OBJECTIVE) {
-      throw new Error(`AI gave the terminal objective "${o.text}" too many connections — please try regenerating.`);
+      throw new UserError(`AI gave the terminal objective "${o.text}" too many connections — please try regenerating.`);
     }
-  }
-
-  // Regenerating replaces this plan's previous strategy map.
-  const { error: deleteError } = await supabase.from("strategy_map_connections").delete().eq("plan_id", planId);
-  if (deleteError) throw deleteError;
-
-  if (connections.length > 0) {
-    const { error: insertError } = await supabase.from("strategy_map_connections").insert(
-      connections.map((c) => ({
-        plan_id: planId,
-        tenant_id: plan.tenant_id,
-        from_objective_id: c.from,
-        to_objective_id: c.to,
-        connection_type: c.type,
-      })),
-    );
-    if (insertError) throw insertError;
   }
 
   return {

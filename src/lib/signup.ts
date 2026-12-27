@@ -2,6 +2,8 @@ import "server-only";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { LICENSE_TIER_DEFAULT_SEATS } from "@/lib/licensing";
+import { deleteLoginWithoutProfile } from "@/lib/orphaned-login";
+import { authErrorForUser, UserError } from "@/lib/user-error";
 
 export type SignUpNewTenantParams = {
   email: string;
@@ -50,11 +52,30 @@ export async function signUpNewTenant(
     // their own email benefits from being told to log in instead, unlike
     // the invite case where an admin is probing someone else's email).
     if (authError.code === "email_exists" || authError.code === "user_already_exists") {
-      throw new Error(ALREADY_REGISTERED_MESSAGE);
+      throw new UserError(ALREADY_REGISTERED_MESSAGE);
     }
-    throw authError;
+    throw authErrorForUser(authError);
   }
   if (!authData.user) throw new Error("Signup failed — please try again.");
+
+  const admin = createAdminClient();
+
+  // For an email that was invited or signed up but never confirmed, signUp()
+  // sends the email again and returns the existing user's real id. That account
+  // belongs to someone, so nothing is created or rolled back here, and the
+  // visitor gets the normal answer.
+  const { data: existingProfile, error: existingProfileError } = await admin
+    .from("users")
+    .select("id")
+    .eq("id", authData.user.id)
+    .maybeSingle();
+  if (existingProfileError) throw existingProfileError;
+  if (existingProfile) {
+    // A session only comes back when the project does not confirm emails. The
+    // visitor has not shown that the address is theirs, so they don't keep it.
+    if (authData.session) await supabase.auth.signOut({ scope: "local" });
+    return { needsEmailConfirmation: true };
+  }
 
   // When both "Confirm email" and "Confirm phone" are enabled in the
   // Supabase project (the typical/recommended setting), signUp() called
@@ -67,10 +88,8 @@ export async function signUpNewTenant(
   // existing email would silently create a garbage tenant and an orphaned
   // profile row keyed to an id nobody can ever actually log in as.
   if (authData.user.identities && authData.user.identities.length === 0) {
-    throw new Error(ALREADY_REGISTERED_MESSAGE);
+    throw new UserError(ALREADY_REGISTERED_MESSAGE);
   }
-
-  const admin = createAdminClient();
 
   // New tenants get the same column defaults a super_admin would leave
   // unset for any other tenant today (license_tier: 'basic', license_status:
@@ -89,7 +108,7 @@ export async function signUpNewTenant(
     .select("id")
     .single();
   if (tenantError) {
-    await admin.auth.admin.deleteUser(authData.user.id);
+    await deleteLoginWithoutProfile(admin, authData.user.id);
     throw tenantError;
   }
 
@@ -104,11 +123,16 @@ export async function signUpNewTenant(
     p_role: "company_admin",
     p_department: null,
   });
+  if (profileError?.code === "23505") {
+    // Unique violation: the same form submitted twice at once. The other
+    // request created the account, so only this one's spare tenant goes.
+    await admin.from("tenants").delete().eq("id", tenant.id);
+    return { needsEmailConfirmation: true };
+  }
   if (profileError) {
-    // Same "don't leave an orphaned login behind" reasoning as
-    // inviteUserAccount, extended to also clean up the tenant row this
-    // function (unlike inviteUserAccount) is the one that created.
-    await admin.auth.admin.deleteUser(authData.user.id);
+    // As in inviteUserAccount, plus the tenant row that only this function
+    // creates.
+    await deleteLoginWithoutProfile(admin, authData.user.id);
     await admin.from("tenants").delete().eq("id", tenant.id);
     throw profileError;
   }

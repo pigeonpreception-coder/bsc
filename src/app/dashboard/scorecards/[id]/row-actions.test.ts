@@ -13,6 +13,8 @@ const {
   scorecardMaybeSingleMock,
   snapshotInsertMock,
   candidateResolverMock,
+  captureExceptionMock,
+  revalidatePathMock,
 } = vi.hoisted(() => ({
   getCurrentUserMock: vi.fn(),
   writeAuditLogMock: vi.fn(),
@@ -26,13 +28,16 @@ const {
   scorecardMaybeSingleMock: vi.fn(),
   snapshotInsertMock: vi.fn(),
   candidateResolverMock: vi.fn(),
+  captureExceptionMock: vi.fn(),
+  revalidatePathMock: vi.fn(),
 }));
 
+vi.mock("@sentry/nextjs", () => ({ captureException: captureExceptionMock }));
 vi.mock("@/lib/auth", () => ({ getCurrentUser: getCurrentUserMock }));
 vi.mock("@/lib/audit-log", () => ({ writeAuditLog: writeAuditLogMock }));
 vi.mock("@/lib/performance", () => ({ calculatePerformanceScores: calculatePerformanceScoresMock }));
 vi.mock("@/lib/approval-hierarchy", () => ({ resolveApprovalChain: resolveApprovalChainMock }));
-vi.mock("next/cache", () => ({ revalidatePath: vi.fn() }));
+vi.mock("next/cache", () => ({ revalidatePath: revalidatePathMock }));
 vi.mock("@/lib/supabase/admin", () => ({
   createAdminClient: () => ({
     from: (table: string) => {
@@ -42,9 +47,14 @@ vi.mock("@/lib/supabase/admin", () => ({
             if (cols === "sort_order, strategic_objective, kpi") {
               return { eq: () => ({ eq: () => ({ order: () => Promise.resolve({ data: [] }) }) }) };
             }
-            return { eq: () => ({ single: rowSingleMock }) };
+            // The rows of the whole scorecard, read before an objective changes
+            const all = { order: () => Promise.resolve({ data: [], error: null }) };
+            return { eq: () => ({ single: rowSingleMock, eq: () => all }) };
           },
-          update: (values: Record<string, unknown>) => ({ eq: () => rowUpdateMock(values) }),
+          update: (values: Record<string, unknown>) => ({
+            eq: () => rowUpdateMock(values),
+            in: () => ({ eq: () => rowUpdateMock(values) }),
+          }),
           insert: (values: unknown) => ({ select: () => ({ single: () => rowInsertMock(values) }) }),
           delete: () => ({ eq: () => rowDeleteMock() }),
         };
@@ -114,6 +124,8 @@ beforeEach(() => {
   scorecardMaybeSingleMock.mockReset().mockResolvedValue({ data: editableScorecard });
   snapshotInsertMock.mockReset().mockResolvedValue({ error: null });
   candidateResolverMock.mockReset().mockResolvedValue({ data: { id: "x" } });
+  captureExceptionMock.mockReset();
+  revalidatePathMock.mockReset();
 });
 
 describe("updateScorecardRow — actual field gated by the parent scorecard's workflow state", () => {
@@ -166,6 +178,31 @@ describe("updateScorecardRow — actual field gated by the parent scorecard's wo
     getCurrentUserMock.mockResolvedValue(companyAdmin);
     await updateScorecardRow("row-1", "kpi", "New KPI name");
     expect(rowUpdateMock).toHaveBeenCalledWith(expect.objectContaining({ kpi: "New KPI name" }));
+  });
+});
+
+describe("updateScorecardRow — after the edit is saved", () => {
+  it("reports a failed score recalculation to Sentry, not to the user", async () => {
+    const failure = new Error("numeric field overflow");
+    calculatePerformanceScoresMock.mockRejectedValue(failure);
+    getCurrentUserMock.mockResolvedValue(owner);
+    await expect(updateScorecardRow("row-1", "actual", "95")).resolves.toBeUndefined();
+    expect(captureExceptionMock).toHaveBeenCalledWith(failure, expect.anything());
+    expect(revalidatePathMock).toHaveBeenCalledWith("/dashboard/scorecards/scorecard-1");
+  });
+
+  it("still reports a failed save to the user", async () => {
+    rowUpdateMock.mockResolvedValue({ error: new Error("update failed") });
+    getCurrentUserMock.mockResolvedValue(owner);
+    await expect(updateScorecardRow("row-1", "actual", "95")).rejects.toThrow("update failed");
+    expect(calculatePerformanceScoresMock).not.toHaveBeenCalled();
+  });
+
+  it("recomputes the status when the unit changes the scale of the figures", async () => {
+    rowSingleMock.mockResolvedValue({ data: { ...baseRow, actual: "800 million", target: "1.2", unit: "RWF", status: "on_track" } });
+    getCurrentUserMock.mockResolvedValue(companyAdmin);
+    await updateScorecardRow("row-1", "unit", "RWF billion");
+    expect(rowUpdateMock).toHaveBeenCalledWith({ unit: "RWF billion", status: "off_track" });
   });
 });
 

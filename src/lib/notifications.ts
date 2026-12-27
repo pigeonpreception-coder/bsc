@@ -36,7 +36,8 @@ export type CreateNotificationParams = {
 
 // Security-relevant account events bypass the recipient's own
 // email/SMS-notification preference — same reasoning real systems use for
-// account-security messages vs. routine/activity ones. Everything else
+// account-security messages vs. routine/activity ones. They also reach an
+// inactive account, since that is what they announce. Everything else
 // respects the opt-out/opt-in set in /account.
 const BYPASS_EMAIL_PREFERENCE: ReadonlySet<NotificationType> = new Set(["account_status_changed"]);
 const BYPASS_SMS_PREFERENCE: ReadonlySet<NotificationType> = new Set(["account_status_changed"]);
@@ -67,8 +68,9 @@ export async function createNotification(supabase: SupabaseClient, params: Creat
   }
 
   if (params.email || params.sms) {
-    // One shared lookup for both channels' preferences rather than a
-    // separate query each — checked here, once, rather than pushed onto
+    // One shared lookup for the account's status (a suspended or deactivated
+    // user must not keep getting company messages) and both channels'
+    // preferences — checked here, once, rather than pushed onto
     // every one of this function's call sites. The two channels default
     // oppositely on a failed/empty lookup, matching their own opt-out vs.
     // opt-in defaults: email defaults to sending (email_notifications_enabled
@@ -77,17 +79,18 @@ export async function createNotification(supabase: SupabaseClient, params: Creat
     // fire a text) — see the `!== false` vs `=== true` checks below.
     const needsEmailCheck = !!params.email && !BYPASS_EMAIL_PREFERENCE.has(params.type);
     const needsSmsCheck = !!params.sms && !BYPASS_SMS_PREFERENCE.has(params.type);
-    let recipient: { email_notifications_enabled?: boolean; sms_notifications_enabled?: boolean } | null = null;
+    let recipient: { email_notifications_enabled?: boolean; sms_notifications_enabled?: boolean; status?: string } | null = null;
     if (needsEmailCheck || needsSmsCheck) {
       const { data } = await supabase
         .from("users")
-        .select("email_notifications_enabled, sms_notifications_enabled")
+        .select("email_notifications_enabled, sms_notifications_enabled, status")
         .eq("id", params.userId)
         .maybeSingle();
       recipient = data;
     }
+    const inactive = recipient !== null && recipient.status !== "active";
 
-    if (params.email && (!needsEmailCheck || recipient?.email_notifications_enabled !== false)) {
+    if (params.email && (!needsEmailCheck || (!inactive && recipient?.email_notifications_enabled !== false))) {
       try {
         // sendNotificationEmail already reports a Resend-level { error } to
         // Sentry itself; this catch is for the network/throw case (a fetch
@@ -100,7 +103,7 @@ export async function createNotification(supabase: SupabaseClient, params: Creat
       }
     }
 
-    if (params.sms && (!needsSmsCheck || recipient?.sms_notifications_enabled === true)) {
+    if (params.sms && (!needsSmsCheck || (!inactive && recipient?.sms_notifications_enabled === true))) {
       try {
         await sendNotificationSms(params.sms.to, params.message);
       } catch (err) {

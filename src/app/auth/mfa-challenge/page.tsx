@@ -10,18 +10,19 @@ export default async function MfaChallengePage({
   searchParams: Promise<{ next?: string }>;
 }) {
   const user = await getCurrentUser();
-  if (!user) redirect("/login");
+  // Not /login: middleware would send a blocked user from there back here.
+  if (!user) redirect("/auth/signed-out");
 
   const { next } = await searchParams;
   const safeNext = next && isSafeRedirectPath(next) ? next : "/";
 
   const supabase = await createClient();
 
+  // Same two facts middleware decides on: the level in the token, and the
+  // factors on the server. The library's nextLevel comes from the cookie, and
+  // using it here would bounce between the two whenever that copy is stale.
   const { data: aal } = await supabase.auth.mfa.getAuthenticatorAssuranceLevel();
-  if (aal?.currentLevel !== "aal1" || aal?.nextLevel !== "aal2") {
-    // Nothing to challenge — already at aal2, or no verified factor exists.
-    redirect(safeNext);
-  }
+  if (aal?.currentLevel !== "aal1") redirect(safeNext);
 
   const { data: factors } = await supabase.auth.mfa.listFactors();
   const factor = factors?.totp?.[0];

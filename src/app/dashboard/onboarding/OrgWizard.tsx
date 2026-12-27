@@ -1,6 +1,8 @@
 "use client";
 
 import { useState, useTransition, useCallback } from "react";
+import type { CascadeResult, SetupRun } from "@/lib/bsc-cascade";
+import { actionErrorMessage } from "@/lib/user-error";
 
 // ─── Types ───────────────────────────────────────────────────
 
@@ -144,25 +146,42 @@ function findAncestor(root: PositionNode, nodeId: string, type: PositionType): P
   return findAncestor(root, parent.tempId, type);
 }
 
+/** Replaces each node's tempId with its database id, so that saving again updates the same positions. */
+function withSavedIds(node: PositionNode, idByTempId: Record<string, string>): PositionNode {
+  return {
+    ...node,
+    tempId: idByTempId[node.tempId] ?? node.tempId,
+    children: node.children.map((child) => withSavedIds(child, idByTempId)),
+  };
+}
+
 // ─── Component ───────────────────────────────────────────────
 
 export default function OrgWizard({
   saveAction,
   generateAction,
+  loadRunAction,
   existingPositions,
+  unfinishedRun,
 }: {
-  saveAction: (hierarchy: string) => Promise<void>;
-  generateAction: () => Promise<void>;
+  saveAction: (hierarchy: string) => Promise<Record<string, string>>;
+  generateAction: (mode: "start" | "resume") => Promise<CascadeResult>;
+  loadRunAction: () => Promise<SetupRun>;
   existingPositions?: OrgHierarchy | null;
+  unfinishedRun: CascadeResult | null;
 }) {
   const [hierarchy, setHierarchy] = useState<PositionNode>(
     existingPositions ?? makeDefaultHierarchy
   );
-  const [step, setStep] = useState<"edit" | "review">("edit");
+  const [step, setStep] = useState<"edit" | "review">(unfinishedRun ? "review" : "edit");
   const [isPending, startTransition] = useTransition();
   const [error, setError] = useState<string | null>(null);
+  // Set while generation has begun but isn't finished; clicking generate then
+  // carries on from there instead of saving and starting over.
+  const [progress, setProgress] = useState<CascadeResult | null>(unfinishedRun);
 
   const updateHierarchy = useCallback((updater: (root: PositionNode) => void) => {
+    setProgress(null);
     setHierarchy((prev) => {
       const copy = JSON.parse(JSON.stringify(prev)) as PositionNode;
       updater(copy);
@@ -262,10 +281,38 @@ export default function OrgWizard({
     setError(null);
     startTransition(async () => {
       try {
-        await saveAction(JSON.stringify(hierarchy));
-        await generateAction();
+        let completedBefore = progress?.completed ?? 0;
+        let result: CascadeResult;
+        if (progress) {
+          result = await generateAction("resume");
+        } else {
+          const { scorecards } = await loadRunAction();
+          if (
+            scorecards > 0 &&
+            !confirm(
+              `This deletes the ${scorecards} scorecard${scorecards === 1 ? "" : "s"} your company already has, including any results entered in them, and generates new ones. Continue?`,
+            )
+          ) {
+            return;
+          }
+          const idByTempId = await saveAction(JSON.stringify(hierarchy));
+          setHierarchy((prev) => withSavedIds(prev, idByTempId));
+          result = await generateAction("start");
+        }
+        setProgress(result);
+        // One request can't cover a large organisation, so keep going for as
+        // long as each request still finishes at least one more position.
+        while (!result.done && result.completed > completedBefore) {
+          completedBefore = result.completed;
+          result = await generateAction("resume");
+          setProgress(result);
+        }
       } catch (err) {
-        setError(err instanceof Error ? err.message : "Something went wrong");
+        setError(actionErrorMessage(err));
+        // The server can have got further than the answer that was lost, so ask
+        // where it stands: continuing must not start over.
+        const run = await loadRunAction().catch(() => null);
+        if (run?.progress) setProgress(run.progress);
       }
     });
   };
@@ -587,7 +634,8 @@ export default function OrgWizard({
               <h3 className="text-base font-semibold text-navy">Board of Directors</h3>
             </div>
             <p className="mt-1 text-xs text-gray-500">
-              Top-level governance body. Individual BSC generation is not required at this level.
+              Top-level governance body. Individual BSC generation is not required at this level. Afterwards, link a board
+              member to it on the Team page: they approve the scorecards of those who report to the Board.
             </p>
           </div>
           {node.children.map((child) => renderPositionCard(child, depth + 1))}
@@ -800,6 +848,31 @@ export default function OrgWizard({
           {renderTreeSummary(hierarchy)}
         </div>
 
+        {progress && (
+          <div role="status" className="rounded-md border border-gray-200 bg-gray-50 p-4 text-sm text-gray-700">
+            <p className="font-medium text-navy">
+              {progress.completed} of {progress.total} positions done
+            </p>
+            {!isPending && !progress.done && (
+              <>
+                {progress.failures.length > 0 && (
+                  <ul className="mt-2 list-disc space-y-1 pl-5 text-red-700">
+                    {progress.failures.map((failure, i) => (
+                      <li key={i}>
+                        {failure.positionName}: {failure.error}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+                <p className="mt-2">
+                  Generation stopped before every position was done. Continuing keeps the scorecards that are finished
+                  and generates only the missing ones.
+                </p>
+              </>
+            )}
+          </div>
+        )}
+
         {error && <p className="text-sm text-red-600">{error}</p>}
 
         <div className="flex gap-3">
@@ -817,7 +890,13 @@ export default function OrgWizard({
             disabled={isPending}
             className="rounded-md bg-navy px-6 py-2 text-sm font-semibold text-white hover:bg-navy-light disabled:opacity-50"
           >
-            {isPending ? "Saving & Generating Scorecards… this may take a few minutes" : "Confirm & Generate Scorecards"}
+            {isPending
+              ? progress
+                ? "Generating Scorecards… keep this page open"
+                : "Saving & Generating Scorecards… this may take a few minutes"
+              : progress
+                ? "Generate Missing Scorecards"
+                : "Confirm & Generate Scorecards"}
           </button>
         </div>
       </div>

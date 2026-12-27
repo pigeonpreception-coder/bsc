@@ -1,14 +1,15 @@
 "use server";
 
 import { revalidatePath } from "next/cache";
-import { getCurrentUser } from "@/lib/auth";
+import { getCurrentUser, hasAal2Session } from "@/lib/auth";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { writeAuditLog } from "@/lib/audit-log";
+import { UserError } from "@/lib/user-error";
 
 async function requireSuperAdmin() {
   const user = await getCurrentUser();
-  if (!user || user.role !== "super_admin") {
-    throw new Error("Not authorized");
+  if (!user || user.role !== "super_admin" || !(await hasAal2Session())) {
+    throw new UserError("Not authorized");
   }
   return user;
 }
@@ -25,7 +26,7 @@ export async function resetUserMfaFactors(userId: string) {
   const admin = createAdminClient();
 
   const { data: target } = await admin.from("users").select("tenant_id").eq("id", userId).single();
-  if (!target) throw new Error("User not found");
+  if (!target) throw new UserError("User not found");
 
   const { data } = await admin.auth.admin.mfa.listFactors({ userId });
   for (const factor of data?.factors ?? []) {

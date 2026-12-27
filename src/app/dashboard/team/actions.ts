@@ -9,11 +9,13 @@ import { createAdminClient } from "@/lib/supabase/admin";
 import { inviteUserAccount, type UserRole } from "@/lib/user-invite";
 import { createNotification } from "@/lib/notifications";
 import { writeAuditLog } from "@/lib/audit-log";
+import { assignScorecardOwner } from "@/lib/scorecard-ownership";
+import { UserError } from "@/lib/user-error";
 
 export async function addTeamMember(formData: FormData) {
   const user = await getCurrentUser();
   if (!user || user.role !== "company_admin" || !user.tenant_id) {
-    throw new Error("Not authorized");
+    throw new UserError("Not authorized");
   }
 
   const email = String(formData.get("email") ?? "").trim();
@@ -23,7 +25,7 @@ export async function addTeamMember(formData: FormData) {
   let department = String(formData.get("department") ?? "").trim();
 
   if (!email || !department) {
-    throw new Error("Email and department are required");
+    throw new UserError("Email and department are required");
   }
   assertMaxLength(email, TEXT_LIMITS.email, "Email");
   assertMaxLength(fullName, TEXT_LIMITS.personName, "Name");
@@ -59,6 +61,26 @@ export async function addTeamMember(formData: FormData) {
     origin,
   });
 
+  // Only the invite email was sent again: nothing chosen in the form was
+  // applied, and the person may already hold another position.
+  if (invited.existingRole) {
+    await writeAuditLog(admin, {
+      tenant_id: user.tenant_id,
+      user_id: user.id,
+      action: "resend_invite",
+      resource_type: "user",
+      resource_id: invited.id,
+      old_value: null,
+      new_value: { email, role: invited.existingRole },
+    });
+    if (invited.existingRole !== role || positionId) {
+      throw new UserError(
+        `This person was already invited to your company as ${invited.existingRole.replace("_", " ")}. That invite was sent again, but the role and position chosen here were not applied. You can change their position in the team list.`,
+      );
+    }
+    return;
+  }
+
   await writeAuditLog(admin, {
     tenant_id: user.tenant_id,
     user_id: user.id,
@@ -79,10 +101,11 @@ export async function addTeamMember(formData: FormData) {
       .select("id");
     if (linkError) throw linkError;
     if (!linked || linked.length === 0) {
-      throw new Error(
+      throw new UserError(
         "The team member was created, but that position was just taken by someone else — link them to a different position from the Team page.",
       );
     }
+    await assignScorecardOwner(admin, { tenantId: user.tenant_id, positionId, userId: invited.id, actorId: user.id });
   }
 
   revalidatePath("/dashboard/team");
@@ -100,9 +123,9 @@ const STATUS_MESSAGES: Record<"suspended" | "deactivated", string> = {
 export async function setTeamMemberStatus(userId: string, status: "active" | "suspended" | "deactivated") {
   const user = await getCurrentUser();
   if (!user || user.role !== "company_admin" || !user.tenant_id) {
-    throw new Error("Not authorized");
+    throw new UserError("Not authorized");
   }
-  if (userId === user.id) throw new Error("You can't change your own account status.");
+  if (userId === user.id) throw new UserError("You can't change your own account status.");
 
   const admin = createAdminClient();
 
@@ -113,7 +136,7 @@ export async function setTeamMemberStatus(userId: string, status: "active" | "su
     .eq("tenant_id", user.tenant_id)
     .maybeSingle();
   if (!target || !["manager", "staff", "viewer"].includes(target.role)) {
-    throw new Error("Not authorized");
+    throw new UserError("Not authorized");
   }
 
   const { error } = await admin.from("users").update({ status }).eq("id", userId).eq("tenant_id", user.tenant_id);
@@ -152,7 +175,7 @@ export async function setTeamMemberStatus(userId: string, status: "active" | "su
 export async function assignPosition(formData: FormData) {
   const user = await getCurrentUser();
   if (!user || user.role !== "company_admin" || !user.tenant_id) {
-    throw new Error("Not authorized");
+    throw new UserError("Not authorized");
   }
 
   const targetUserId = String(formData.get("user_id") ?? "").trim();
@@ -171,7 +194,7 @@ export async function assignPosition(formData: FormData) {
     .eq("id", targetUserId)
     .eq("tenant_id", user.tenant_id)
     .maybeSingle();
-  if (!targetUser) throw new Error("Not authorized");
+  if (!targetUser) throw new UserError("Not authorized");
 
   let department: string | null = null;
   let alreadyAssignedHere = false;
@@ -184,7 +207,7 @@ export async function assignPosition(formData: FormData) {
       .single();
 
     if (targetPosition?.user_id && targetPosition.user_id !== targetUserId) {
-      throw new Error("That position is already held by someone else — unassign them first.");
+      throw new UserError("That position is already held by someone else — unassign them first.");
     }
     department = targetPosition?.section_name || targetPosition?.office_department_name || null;
     // Re-submitting the same user/position pair is a no-op change, not a
@@ -208,6 +231,10 @@ export async function assignPosition(formData: FormData) {
       .eq("id", positionId)
       .eq("tenant_id", user.tenant_id);
     if (assignError) throw assignError;
+    // Also when the same pair is re-submitted: that is how an admin repairs a
+    // scorecard whose owner could not be set the first time. Unlinking alone
+    // moves nothing: a scorecard waits with its owner for the next holder.
+    await assignScorecardOwner(admin, { tenantId: user.tenant_id, positionId, userId: targetUserId, actorId: user.id });
 
     // Keep users.department in sync with the org chart going forward.
     // Only touched on assignment, not on unassignment, so someone between

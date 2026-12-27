@@ -6,42 +6,46 @@ import { generateStrategyMapConnections } from "@/lib/strategy-map-generation";
 import { computeMapOrder, resolveConnections } from "@/lib/strategy-map-layout";
 import { checkAiGenerationRateLimit, recordAiGenerationAttempt } from "@/lib/rate-limit";
 import { createAdminClient } from "@/lib/supabase/admin";
+import { UserError } from "@/lib/user-error";
 
 export async function generateStrategyMap(planId: string) {
   const { user, plan } = await requireCompanyAdminForPlan(planId);
 
   const rateLimit = await checkAiGenerationRateLimit(user.id);
-  if (!rateLimit.allowed) throw new Error(rateLimit.reason);
+  if (!rateLimit.allowed) throw new UserError(rateLimit.reason);
 
   try {
     const { objectives, connections } = await generateStrategyMapConnections(planId, plan.tenant_id);
 
-    const rawOrder = computeMapOrder(objectives, connections);
-    const levelById = new Map(objectives.map((o) => [o.id, o.level]));
-    const resolved = resolveConnections(connections, rawOrder, levelById);
+    // Laid out in full before the previous map is deleted. Only the resolved
+    // set is stored: a lateral edge between non-adjacent objectives would be
+    // drawn behind the boxes that sit between them.
+    const mapOrder = computeMapOrder(objectives, connections);
+    const resolved = resolveConnections(connections, mapOrder);
 
     const admin = createAdminClient();
 
-    // resolveConnections may drop lateral edges whose endpoints didn't end
-    // up adjacent (see strategy-map-layout.ts) — generateStrategyMapConnections
-    // already persisted every candidate edge, so any dropped here must be
-    // deleted too. Otherwise a stored-but-invalid lateral edge could get
-    // rendered as an arc between non-adjacent objectives, breaking the
-    // containment guarantee (§9) that lateral arcs never cross verticals.
-    const resolvedKeys = new Set(resolved.map((c) => `${c.from}>${c.to}`));
-    const dropped = connections.filter((c) => !resolvedKeys.has(`${c.from}>${c.to}`));
-    for (const c of dropped) {
-      const { error } = await admin
-        .from("strategy_map_connections")
-        .delete()
-        .eq("plan_id", planId)
-        .eq("tenant_id", plan.tenant_id)
-        .eq("from_objective_id", c.from)
-        .eq("to_objective_id", c.to);
-      if (error) throw error;
+    const { error: deleteError } = await admin
+      .from("strategy_map_connections")
+      .delete()
+      .eq("plan_id", planId)
+      .eq("tenant_id", plan.tenant_id);
+    if (deleteError) throw deleteError;
+
+    if (resolved.length > 0) {
+      const { error: insertError } = await admin.from("strategy_map_connections").insert(
+        resolved.map((c) => ({
+          plan_id: planId,
+          tenant_id: plan.tenant_id,
+          from_objective_id: c.from,
+          to_objective_id: c.to,
+          connection_type: c.type,
+        })),
+      );
+      if (insertError) throw insertError;
     }
 
-    for (const [objectiveId, order] of rawOrder) {
+    for (const [objectiveId, order] of mapOrder) {
       const { error } = await admin
         .from("strategic_objectives")
         .update({ map_order: order })

@@ -58,12 +58,46 @@ export function needsMandatoryMfaEnrollment(role: string | null, aal: Aal, pathn
   return role === "company_admin" || role === "super_admin";
 }
 
+/**
+ * What is wrong with the two settings every page needs, or null. Names the
+ * setting but never repeats its value, because the text is shown publicly.
+ */
+export function supabaseSettingsProblem(url: string | undefined, anonKey: string | undefined): string | null {
+  const missing = [
+    !url?.trim() && "NEXT_PUBLIC_SUPABASE_URL",
+    !anonKey?.trim() && "NEXT_PUBLIC_SUPABASE_ANON_KEY",
+  ].filter(Boolean);
+  if (missing.length > 0) return `Missing: ${missing.join(", ")}.`;
+  if (!/^https?:\/\//i.test(url!.trim()) || !URL.canParse(url!.trim())) {
+    return "NEXT_PUBLIC_SUPABASE_URL is not a full web address starting with https://.";
+  }
+  // Such as the dots copied from a masked field, or a line break.
+  if (!/^[\x21-\x7e]+$/.test(anonKey!.trim())) {
+    return "NEXT_PUBLIC_SUPABASE_ANON_KEY contains characters that a key never has.";
+  }
+  return null;
+}
+
 export async function updateSession(request: NextRequest) {
+  const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
+  const supabaseAnonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
+
+  // Without this check the client below throws, and all that visitors and the
+  // administrator see is MIDDLEWARE_INVOCATION_FAILED on every page.
+  const problem = supabaseSettingsProblem(supabaseUrl, supabaseAnonKey);
+  if (problem) {
+    console.error(`Supabase settings: ${problem}`);
+    return new NextResponse(
+      `This site is not set up correctly yet. The administrator needs to correct a setting and redeploy. ${problem}`,
+      { status: 503, headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" } },
+    );
+  }
+
   let supabaseResponse = NextResponse.next({ request });
 
   const supabase = createServerClient(
-    process.env.NEXT_PUBLIC_SUPABASE_URL!,
-    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!,
+    supabaseUrl!,
+    supabaseAnonKey!,
     {
       // See src/lib/supabase/server.ts for why only `secure` is overridden.
       cookieOptions: { secure: true },

@@ -1,4 +1,5 @@
-import { describe, it, expect } from "vitest";
+import { afterEach, describe, it, expect, vi } from "vitest";
+import { NextRequest } from "next/server";
 import { unstable_doesMiddlewareMatch } from "next/experimental/testing/server";
 import { config } from "../../../middleware";
 import {
@@ -6,7 +7,55 @@ import {
   isPublicPath,
   needsMfaChallenge,
   needsMandatoryMfaEnrollment,
+  supabaseSettingsProblem,
+  updateSession,
 } from "./middleware";
+
+describe("Supabase settings", () => {
+  const URL_OK = "https://abc.supabase.co";
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+  });
+
+  it.each([
+    [undefined, undefined, "Missing: NEXT_PUBLIC_SUPABASE_URL, NEXT_PUBLIC_SUPABASE_ANON_KEY."],
+    [" ", "key", "Missing: NEXT_PUBLIC_SUPABASE_URL."],
+    [URL_OK, "", "Missing: NEXT_PUBLIC_SUPABASE_ANON_KEY."],
+  ])("names what is missing (%s, %s)", (url, key, expected) => {
+    expect(supabaseSettingsProblem(url, key)).toBe(expected);
+  });
+
+  it.each(["abc.supabase.co", '"https://abc.supabase.co"', "postgresql://abc.supabase.co", "https://"])(
+    "refuses the address %s without repeating it",
+    (url) => {
+      const problem = supabaseSettingsProblem(url, "key");
+      expect(problem).toContain("NEXT_PUBLIC_SUPABASE_URL is not");
+      expect(problem).not.toContain("supabase.co");
+    },
+  );
+
+  it("refuses the dots of a masked key", () => {
+    expect(supabaseSettingsProblem(URL_OK, "••••••••")).toContain("NEXT_PUBLIC_SUPABASE_ANON_KEY contains");
+  });
+
+  it.each(["eyJhbGciOi.J9_a-b.c", "sb_publishable_abc-123", " key\n"])("accepts the key %j", (key) => {
+    expect(supabaseSettingsProblem(URL_OK, key)).toBeNull();
+  });
+
+  it("answers every page with the reason instead of crashing", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.stubEnv("NEXT_PUBLIC_SUPABASE_URL", "");
+    vi.stubEnv("NEXT_PUBLIC_SUPABASE_ANON_KEY", "secret-value");
+    const response = await updateSession(new NextRequest("http://localhost/login"));
+    expect(response.status).toBe(503);
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    const text = await response.text();
+    expect(text).toContain("Missing: NEXT_PUBLIC_SUPABASE_URL.");
+    expect(text).not.toContain("secret-value");
+  });
+});
 
 describe("middleware matcher", () => {
   const runsOn = (url: string) => unstable_doesMiddlewareMatch({ config, url });
